@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from threading import Event
+
+from foldorg.core.scan_cancellation import raise_if_cancelled
 
 EXTENSION_CATEGORIES: dict[str, str] = {
     # Presentations
@@ -39,7 +42,7 @@ def _destination_key(value: str) -> str:
     return os.path.normcase(value.replace("/", os.sep)).casefold()
 
 
-def build_taxonomy_plan(root_folder: str, files: list[dict]) -> dict:
+def build_taxonomy_plan(root_folder: str, files: list[dict], cancel_event: Event | None = None) -> dict:
     """Build deterministic suggestions only; this function does not alter files."""
     root = Path(root_folder).resolve()
     moves: list[dict] = []
@@ -49,6 +52,7 @@ def build_taxonomy_plan(root_folder: str, files: list[dict]) -> dict:
     destination_sources: dict[str, str] = {}
 
     for record in sorted(files, key=lambda item: (item["relative_path"].casefold(), item["relative_path"])):
+        raise_if_cancelled(cancel_event)
         source_rel = record["relative_path"]
         category = category_for_extension(record.get("extension", ""))
         if category is None:
@@ -87,6 +91,7 @@ def build_taxonomy_plan(root_folder: str, files: list[dict]) -> dict:
             "reason": f"Categorize {record.get('extension') or 'file'} under {category}.",
         })
 
+    raise_if_cancelled(cancel_event)
     return {
         "moves": moves,
         "conflicts": conflicts,

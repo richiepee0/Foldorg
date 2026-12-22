@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import Event
 
 from PySide6.QtCore import QObject, QThread, Signal
 from PySide6.QtGui import QGuiApplication
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from foldorg.core.scanner import scan_folder
+from foldorg.core.scan_cancellation import ScanCancelled
 from foldorg.core.duplicate_detector import detect_duplicates
 from foldorg.core.taxonomy import build_taxonomy_plan
 from foldorg.core.settings_store import SettingsStore
@@ -35,15 +37,22 @@ class ScanWorker(QObject):
     progress = Signal(str)
     completed = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, folder: str, settings: dict):
         super().__init__()
         self.folder = folder
         self.settings = settings
+        self.cancel_event = Event()
+
+    def request_cancel(self):
+        self.cancel_event.set()
 
     def run(self):
         try:
-            inventory = scan_folder(self.folder, self.progress.emit)
+            inventory = scan_folder(
+                self.folder, self.progress.emit, cancel_event=self.cancel_event
+            )
             results = {
                 "inventory": inventory,
                 "duplicates": None,
@@ -52,13 +61,20 @@ class ScanWorker(QObject):
             }
             if self.settings.get("duplicate_detection"):
                 results["duplicates"] = detect_duplicates(
-                    self.folder, inventory["files"], self.progress.emit
+                    self.folder, inventory["files"], self.progress.emit,
+                    cancel_event=self.cancel_event,
                 )
             if self.settings.get("taxonomy"):
+                if self.cancel_event.is_set():
+                    raise ScanCancelled("Scan cancelled by user.")
                 self.progress.emit("Applying deterministic file-type taxonomy…")
-                results["taxonomy"] = build_taxonomy_plan(self.folder, inventory["files"])
+                results["taxonomy"] = build_taxonomy_plan(self.folder, inventory["files"], cancel_event=self.cancel_event)
+            if self.cancel_event.is_set():
+                raise ScanCancelled("Scan cancelled by user.")
             self.progress.emit("Preparing scan results…")
             self.completed.emit(results)
+        except ScanCancelled:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -158,8 +174,13 @@ class MainWindow(QMainWindow):
         self.folder_path.setPlaceholderText("Browse to choose a folder…")
         self.browse_button = QPushButton("Browse")
         self.browse_button.clicked.connect(self.choose_folder)
+        self.cancel_scan_button = QPushButton("Cancel scan")
+        self.cancel_scan_button.setObjectName("secondaryButton")
+        self.cancel_scan_button.clicked.connect(self.cancel_scan)
+        self.cancel_scan_button.hide()
         folder_row.addWidget(self.folder_path, 1)
         folder_row.addWidget(self.browse_button)
+        folder_row.addWidget(self.cancel_scan_button)
         folder_layout.addLayout(folder_row)
 
         self.progress_bar = QProgressBar()
@@ -269,6 +290,8 @@ class MainWindow(QMainWindow):
         self.settings_button.setEnabled(False)
         self.scan_status.setText("Scanning…")
         self.progress_bar.show()
+        self.cancel_scan_button.setEnabled(True)
+        self.cancel_scan_button.show()
         self.progress_label.setText("Starting scan…")
         self.progress_label.show()
         self.overview_title.setText("Scanning your folder")
@@ -282,10 +305,13 @@ class MainWindow(QMainWindow):
         worker.progress.connect(self._on_scan_progress)
         worker.completed.connect(self._on_scan_completed)
         worker.failed.connect(self._on_scan_failed)
+        worker.cancelled.connect(self._on_scan_cancelled)
         worker.completed.connect(thread.quit)
         worker.failed.connect(thread.quit)
+        worker.cancelled.connect(thread.quit)
         worker.completed.connect(worker.deleteLater)
         worker.failed.connect(worker.deleteLater)
+        worker.cancelled.connect(worker.deleteLater)
         thread.finished.connect(self._on_scan_thread_finished)
         thread.finished.connect(thread.deleteLater)
 
@@ -293,8 +319,29 @@ class MainWindow(QMainWindow):
         self.scan_worker = worker
         thread.start()
 
+    def cancel_scan(self):
+        if self.scan_worker is None:
+            return
+        self.cancel_scan_button.setEnabled(False)
+        self.scan_status.setText("Cancelling…")
+        self.progress_label.setText("Cancelling scan…")
+        self.scan_worker.request_cancel()
+
     def _on_scan_progress(self, message: str):
         self.progress_label.setText(message)
+
+    def _on_scan_cancelled(self):
+        self.latest_results = None
+        self.scan_status.setText("Scan cancelled")
+        self.overview_title.setText("Scan cancelled")
+        self.overview_text.setText("No changes were made. Select a folder to scan again.")
+        self.files_table.setRowCount(0)
+        self.files_card.set_value("—")
+        self.folders_card.set_value("—")
+        self.size_card.set_value("—")
+        self.duplicates_card.set_value("—")
+        self._rebuild_analysis_tabs({"duplicates": None, "taxonomy": None})
+        self.tabs.setCurrentIndex(0)
 
     def _on_scan_thread_finished(self):
         self.scan_thread = None
@@ -303,6 +350,8 @@ class MainWindow(QMainWindow):
         self.settings_button.setEnabled(True)
         self.progress_bar.hide()
         self.progress_label.hide()
+        self.cancel_scan_button.hide()
+        self.cancel_scan_button.setEnabled(True)
 
     def _on_scan_failed(self, message: str):
         self.scan_status.setText("Scan failed")

@@ -19,7 +19,7 @@ The current version focuses on a small set of predictable, reviewable operations
 
 | Feature | Current behavior |
 |---|---|
-| Automatic folder scan | Selecting a folder starts the scan; there is no separate Scan button. |
+| Automatic folder scan | Selecting a folder starts the scan; there is no separate Scan button. Users can cancel an active scan. |
 | File inventory | Collects file name, extension, type, size, relative path, and timestamps where available. |
 | Duplicate Detection | Optional SHA-256 analysis; files are first grouped by size to reduce unnecessary hashing. |
 | Taxonomy | Optional deterministic extension mapping, such as `.pptx` → `Presentations`, `.png` → `Images`, and `.mp3` → `Audio`. |
@@ -81,7 +81,7 @@ See [docs/architecture.md](docs/architecture.md) for component responsibilities,
 ### 1. Clone the repository
 
 ```powershell
-git clone https://github.com/richiepee0/foldorg-desktop.git
+git clone https://github.com/richiepee0/Foldorg.git
 cd foldorg-desktop
 ```
 
@@ -145,7 +145,7 @@ For security concerns, see [SECURITY.md](SECURITY.md).
 - Unknown extensions remain uncategorized.
 - Duplicate Detection identifies exact content matches, not visually similar images or semantically similar documents.
 - The current undo system retains the latest successful move batch rather than a complete multi-session history.
-- Large folders and large files may take time to hash; richer progress reporting and cancellation are future improvements.
+- Large folders and large files may take time to hash; users can cancel a scan cooperatively during folder traversal and SHA-256 hashing.
 - The application has not yet been packaged into a signed Windows installer.
 - The optional local AI integration is a future extension, not part of the current working feature set.
 
