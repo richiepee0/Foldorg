@@ -1,11 +1,17 @@
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from foldorg.core.large_files import find_large_files
 from foldorg.core.scanner import scan_folder
 from foldorg.core.duplicate_detector import detect_duplicates
 from foldorg.core.taxonomy import build_taxonomy_plan
-from foldorg.core.file_operations import apply_moves, undo_moves
+from foldorg.core.file_operations import apply_moves, load_history, save_history, undo_moves
+from foldorg.ui.compare_trees import after_structure
+from foldorg.ui.main_window import analyze_folder
 
 
 class FoldorgCoreTests(unittest.TestCase):
@@ -25,6 +31,64 @@ class FoldorgCoreTests(unittest.TestCase):
         self.assertEqual(result["folder_count"], 1)
         self.assertEqual(result["total_bytes"], 10)
         self.assertEqual({item["extension"] for item in result["files"]}, {".pptx", ".png"})
+
+    def test_scan_rejects_a_folder_over_the_file_limit(self):
+        for name in ("a.txt", "b.txt"):
+            (self.root / name).write_text(name, encoding="utf-8")
+        self.assertEqual(scan_folder(str(self.root), max_files=2)["file_count"], 2)
+        with self.assertRaisesRegex(ValueError, "more than 1 files"):
+            scan_folder(str(self.root), max_files=1)
+
+    def test_taxonomy_leaves_hidden_and_system_files_in_place(self):
+        for name in ("desktop.ini", ".env", "~$draft.docx", "notes.txt"):
+            (self.root / name).write_text("x", encoding="utf-8")
+        settings = {"duplicate_detection": False, "taxonomy": True}
+        results = analyze_folder(str(self.root), settings, lambda *_: None, Event())
+        self.assertEqual([move["source"] for move in results["taxonomy"]["moves"]], ["notes.txt"])
+
+
+
+    def test_after_preview_drops_folders_the_moves_empty(self):
+        moves = [{"source": "old/a.txt", "destination": "Documents/a.txt"}]
+        self.assertEqual(after_structure(["b.xyz", "old/a.txt"], moves), ["Documents/a.txt", "b.xyz"])
+
+    def test_apply_removes_emptied_folders_and_history_undoes_in_reverse(self):
+        (self.root / "old" / "deep").mkdir(parents=True)
+        (self.root / "old" / "deep" / "a.txt").write_text("a", encoding="utf-8")
+        (self.root / "keep").mkdir()
+        before = sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*"))
+
+        first = apply_moves(str(self.root), [{"source": "old/deep/a.txt", "destination": "Docs/a.txt"}])
+        second = apply_moves(str(self.root), [{"source": "Docs/a.txt", "destination": "Final/b.txt"}])
+        self.assertFalse((self.root / "old").exists())
+        self.assertFalse((self.root / "Docs").exists())
+        self.assertTrue((self.root / "keep").is_dir())
+
+        state = self.root.parent / f"{self.root.name}-history.json"
+        self.addCleanup(state.unlink, missing_ok=True)
+        save_history(str(state), [{"root": str(self.root), "journal": j} for j in (first, second)])
+        for entry in reversed(load_history(str(state))):
+            undo_moves(entry["root"], entry["journal"])
+
+        after = sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*"))
+        self.assertEqual(after, before)
+
+    def test_large_files_are_filtered_and_sorted_largest_first(self):
+        files = [
+            {"relative_path": "small.bin", "size_bytes": 9},
+            {"relative_path": "edge.bin", "size_bytes": 10},
+            {"relative_path": "big.bin", "size_bytes": 30},
+        ]
+        result = find_large_files(str(self.root), files, threshold_bytes=10)
+        self.assertEqual([item["relative_path"] for item in result["files"]], ["big.bin", "edge.bin"])
+        self.assertEqual(result["large_total_bytes"], 40)
+
+    def test_low_disk_space_is_flagged_below_ten_percent_free(self):
+        for free, expected in ((9, True), (10, False)):
+            usage = SimpleNamespace(total=100, used=100 - free, free=free)
+            with patch("foldorg.core.large_files.shutil.disk_usage", return_value=usage):
+                result = find_large_files(str(self.root), [])
+            self.assertEqual(result["low_disk_space"], expected)
 
     def test_duplicate_detection_uses_content_not_name(self):
         content = b"same bytes"

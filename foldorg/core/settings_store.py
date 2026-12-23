@@ -7,6 +7,8 @@ from pathlib import Path
 DEFAULT_SETTINGS = {
     "duplicate_detection": True,
     "taxonomy": True,
+    "ai_model": "gpt-6.2-sol",
+    "dark_theme": False,
 }
 
 
@@ -35,6 +37,8 @@ class SettingsStore:
             return {
                 "duplicate_detection": bool(data.get("duplicate_detection", True)),
                 "taxonomy": bool(data.get("taxonomy", True)),
+                "ai_model": str(data.get("ai_model") or DEFAULT_SETTINGS["ai_model"]),
+                "dark_theme": bool(data.get("dark_theme", False)),
             }
         except (OSError, json.JSONDecodeError, AttributeError):
             return DEFAULT_SETTINGS.copy()
@@ -43,6 +47,8 @@ class SettingsStore:
         data = {
             "duplicate_detection": bool(settings.get("duplicate_detection", False)),
             "taxonomy": bool(settings.get("taxonomy", False)),
+            "ai_model": str(settings.get("ai_model") or DEFAULT_SETTINGS["ai_model"]),
+            "dark_theme": bool(settings.get("dark_theme", False)),
         }
         self.directory.mkdir(parents=True, exist_ok=True)
         temporary = self.settings_path.with_suffix(".tmp")

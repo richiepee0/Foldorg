@@ -10,7 +10,10 @@ Please do not publish sensitive exploit details in a public issue. Use GitHub's 
 
 ## Current safety model
 
-- The current prototype performs local processing and does not send file contents to a remote API.
+- Scanning and analysis run locally. Optional AI planning sends the folder name, relative file paths, sizes, dates, user instructions, and opt-in text excerpts to the OpenAI API only after the user chooses to use AI. The data can be reviewed and files excluded first.
+- AI replies are treated as untrusted and validated before the user sees them.
+- Applying removes folders left empty by the moves; undo recreates them.
+- The API key is kept in Windows Credential Manager. Never commit a key.
 - The scanner collects file metadata; duplicate detection reads bytes only to calculate hashes for candidate files.
 - Duplicate Detection never deletes files.
 - Taxonomy changes require explicit user review and approval.

@@ -14,7 +14,7 @@ This roadmap distinguishes current prototype capabilities from future work. Item
 - [x] Deterministic extension-to-category taxonomy
 - [x] Combined analysis behavior
 - [x] Review and approval for taxonomy moves
-- [x] Latest-batch undo with conservative empty-folder cleanup
+- [x] Multi-operation undo history with conservative empty-folder cleanup
 - [x] Core unit tests for scan, duplicates, taxonomy, apply, and undo safeguards
 
 ## Milestone 2 — Reliability and usability
@@ -28,10 +28,12 @@ This roadmap distinguishes current prototype capabilities from future work. Item
 
 ## Milestone 3 — Advanced organization assistance
 
-- [ ] Define use cases where semantic AI adds value beyond deterministic rules
-- [ ] Add an optional local AI service adapter (for example, Ollama)
-- [ ] Validate all AI responses against a strict schema and selected-folder boundaries
-- [ ] Keep AI recommendations advisory; require review and approval for filesystem changes
+- [x] Large-file and low-disk-space report
+- [x] Add an optional OpenAI API adapter, with the API key stored in Windows Credential Manager
+- [x] Send file metadata and opt-in text excerpts, with a preview and per-file exclusion before sending
+- [x] Let the AI propose a naming convention, file names, and folder names based on the folder's contents
+- [x] Validate all AI responses against a strict schema and selected-folder boundaries
+- [x] Keep AI recommendations advisory; require review and approval for filesystem changes
 
 ## Milestone 4 — Release engineering
 
@@ -44,6 +46,6 @@ This roadmap distinguishes current prototype capabilities from future work. Item
 ## Explicitly out of scope for the current product definition
 
 - Version Management
-- Smart Renaming
+- Renaming without user approval
 - Automatic duplicate deletion
-- Cloud upload of users' files
+- Uploading whole files to a cloud service

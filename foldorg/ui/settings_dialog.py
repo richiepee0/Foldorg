@@ -1,8 +1,10 @@
-from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QLabel, QVBoxLayout, QFrame
+from PySide6.QtWidgets import (
+    QCheckBox, QDialog, QDialogButtonBox, QLabel, QLineEdit, QVBoxLayout,
+)
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings: dict, parent=None):
+    def __init__(self, settings: dict, parent=None, has_api_key: bool = False):
         super().__init__(parent)
         self.setWindowTitle("Foldorg Settings")
         self.setMinimumWidth(460)
@@ -10,43 +12,33 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(14)
 
-        heading = QLabel("Analysis preferences")
-        heading.setObjectName("dialogHeading")
-        description = QLabel(
-            "Choose which optional analyses Foldorg performs whenever you select a folder. "
-            "The basic file inventory is always collected."
-        )
-        description.setObjectName("mutedText")
-        description.setWordWrap(True)
+        heading = QLabel("Settings")
+        heading.setObjectName("heading")
         layout.addWidget(heading)
-        layout.addWidget(description)
 
-        self.duplicates = QCheckBox("Duplicate Detection")
+        self.duplicates = QCheckBox("Find duplicate files")
         self.duplicates.setChecked(bool(settings.get("duplicate_detection", True)))
-        duplicate_help = QLabel(
-            "Find exact duplicate files by comparing their contents with SHA-256. "
-            "Files are reported, never deleted automatically."
-        )
-        duplicate_help.setObjectName("mutedText")
-        duplicate_help.setWordWrap(True)
-
-        self.taxonomy = QCheckBox("Taxonomy")
+        self.taxonomy = QCheckBox("Taxonomy: sort into Documents, Images, Videos…")
         self.taxonomy.setChecked(bool(settings.get("taxonomy", True)))
-        taxonomy_help = QLabel(
-            "Group file types into standard categories such as Presentations, Images, "
-            "Audio, Videos, Documents, Spreadsheets and PDFs."
-        )
-        taxonomy_help.setObjectName("mutedText")
-        taxonomy_help.setWordWrap(True)
-
         layout.addWidget(self.duplicates)
-        layout.addWidget(duplicate_help)
-        divider = QFrame()
-        divider.setFrameShape(QFrame.HLine)
-        divider.setObjectName("subtleDivider")
-        layout.addWidget(divider)
         layout.addWidget(self.taxonomy)
-        layout.addWidget(taxonomy_help)
+
+        ai_help = QLabel("OpenAI API key (optional, only for AI naming)")
+        ai_help.setWordWrap(True)
+        layout.addSpacing(8)
+        layout.addWidget(ai_help)
+        self.api_key = QLineEdit()
+        self.api_key.setEchoMode(QLineEdit.Password)
+        self.api_key.setPlaceholderText(
+            "Key saved. Leave blank to keep it." if has_api_key else "Paste your OpenAI API key"
+        )
+        layout.addWidget(self.api_key)
+        self.remove_key = QCheckBox("Remove saved key")
+        self.remove_key.setVisible(has_api_key)
+        layout.addWidget(self.remove_key)
+        layout.addWidget(QLabel("Model"))
+        self.model = QLineEdit(settings.get("ai_model", ""))
+        layout.addWidget(self.model)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -58,4 +50,5 @@ class SettingsDialog(QDialog):
         return {
             "duplicate_detection": self.duplicates.isChecked(),
             "taxonomy": self.taxonomy.isChecked(),
+            "ai_model": self.model.text().strip(),
         }

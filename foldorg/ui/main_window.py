@@ -1,25 +1,38 @@
+"""Four screens: home, loading, plan preview, and all done."""
 from __future__ import annotations
 
+import os
+import threading
+from datetime import datetime
 from pathlib import Path
+from threading import Event
 
-from PySide6.QtCore import QObject, QThread, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QObject, Qt, Signal, Slot
+from PySide6.QtGui import QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QFileDialog, QLineEdit, QTableWidget, QTableWidgetItem, QHeaderView,
-    QProgressBar, QTabWidget, QMessageBox, QFrame, QGridLayout,
-    QAbstractItemView, QDialog,
+    QAbstractItemView, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QListWidget,
+    QMainWindow, QMessageBox, QProgressBar, QPushButton, QStackedWidget, QTableWidgetItem,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
-from foldorg.core.scanner import scan_folder
+from foldorg.core.ai_client import request_plan_in_batches
+from foldorg.core.ai_payload import AI_MAX_FILES, MAX_FOLDER_FILES, build_payload, eligible_files
+from foldorg.core.ai_plan import build_ai_plan
+from foldorg.core.api_key import delete_api_key, load_api_key, save_api_key
 from foldorg.core.duplicate_detector import detect_duplicates
-from foldorg.core.taxonomy import build_taxonomy_plan
-from foldorg.core.settings_store import SettingsStore
 from foldorg.core.file_operations import (
-    apply_moves, undo_moves, save_undo_state, load_undo_state, clear_undo_state,
+    apply_moves, load_history, save_history, undo_moves,
 )
+from foldorg.core.large_files import find_large_files
+from foldorg.core.scan_cancellation import raise_if_cancelled
+from foldorg.core.scanner import scan_folder
+from foldorg.core.settings_store import SettingsStore
+from foldorg.core.taxonomy import build_taxonomy_plan
+from foldorg.ui.ai_dialogs import ConfirmSendDialog, make_table
 from foldorg.ui.settings_dialog import SettingsDialog
-from foldorg.ui.review_dialog import ReviewDialog
+from foldorg.ui.compare_trees import AfterTree, BeforeTree
+from foldorg.ui.theme import RESOURCES, apply_theme
+from foldorg.ui.why_dialog import WhyDialog
 
 
 def format_size(byte_count: int) -> str:
@@ -31,514 +44,601 @@ def format_size(byte_count: int) -> str:
     return f"{byte_count:,} B"
 
 
-class ScanWorker(QObject):
-    progress = Signal(str)
-    completed = Signal(object)
-    failed = Signal(str)
+def plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
 
-    def __init__(self, folder: str, settings: dict):
-        super().__init__()
-        self.folder = folder
-        self.settings = settings
 
-    def run(self):
+def analyze_folder(folder: str, settings: dict, report, cancel_event: Event) -> dict:
+    report(10, "Reading file names…")
+    inventory = scan_folder(folder, cancel_event=cancel_event, max_files=MAX_FOLDER_FILES)
+    report(40, "Looking for duplicates… large folders can take a few minutes")
+    duplicates = None
+    if settings["duplicate_detection"]:
+        duplicates = detect_duplicates(folder, inventory["files"], cancel_event=cancel_event)
+    report(75, "Checking file sizes…")
+    large_files = find_large_files(folder, inventory["files"])
+    taxonomy = {"moves": [], "conflicts": []}
+    if settings["taxonomy"]:
+        taxonomy = build_taxonomy_plan(
+            folder, eligible_files(inventory["files"]), cancel_event=cancel_event
+        )
+    report(100, "Scan complete")
+    return {"inventory": inventory, "duplicates": duplicates,
+            "large_files": large_files, "taxonomy": taxonomy}
+
+
+class BackgroundTask(QObject):
+    """Run work on a daemon thread and deliver the outcome on the UI thread."""
+    progress = Signal(int, str)
+    _finished = Signal(object, object)
+
+    def __init__(self, parent, work, on_success, on_error, on_progress=None):
+        super().__init__(parent)
+        self.cancelled = False
+        self.on_success, self.on_error, self.on_progress = on_success, on_error, on_progress
+        self.progress.connect(self._report)
+        self._finished.connect(self._deliver)
+        threading.Thread(target=self._run, args=(work,), daemon=True).start()
+
+    def _run(self, work):
         try:
-            inventory = scan_folder(self.folder, self.progress.emit)
-            results = {
-                "inventory": inventory,
-                "duplicates": None,
-                "taxonomy": None,
-                "settings": self.settings,
-            }
-            if self.settings.get("duplicate_detection"):
-                results["duplicates"] = detect_duplicates(
-                    self.folder, inventory["files"], self.progress.emit
-                )
-            if self.settings.get("taxonomy"):
-                self.progress.emit("Applying deterministic file-type taxonomy…")
-                results["taxonomy"] = build_taxonomy_plan(self.folder, inventory["files"])
-            self.progress.emit("Preparing scan results…")
-            self.completed.emit(results)
+            result, error = work(self.progress.emit), None
         except Exception as exc:
-            self.failed.emit(str(exc))
+            result, error = None, exc
+        self._finished.emit(result, error)
+
+    @Slot(int, str)
+    def _report(self, value: int, message: str):
+        if self.on_progress and not self.cancelled:
+            self.on_progress(value, message)
+
+    @Slot(object, object)
+    def _deliver(self, result, error):
+        if not self.cancelled:
+            if error is None:
+                self.on_success(result)
+            else:
+                self.on_error(error)
+        self.deleteLater()
 
 
-class MetricCard(QFrame):
-    def __init__(self, label: str, value: str = "—"):
-        super().__init__()
-        self.setObjectName("metricCard")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 13, 16, 13)
-        layout.setSpacing(3)
-        self.value_label = QLabel(value)
-        self.value_label.setObjectName("metricValue")
-        label_widget = QLabel(label)
-        label_widget.setObjectName("mutedText")
-        layout.addWidget(self.value_label)
-        layout.addWidget(label_widget)
+def _button(text: str, on_click, name: str = "") -> QPushButton:
+    button = QPushButton(text)
+    button.setObjectName(name)
+    button.setCursor(Qt.PointingHandCursor)
+    button.clicked.connect(lambda: on_click())
+    return button
 
-    def set_value(self, value: str):
-        self.value_label.setText(value)
+
+def _label(text: str = "", name: str = "") -> QLabel:
+    label = QLabel(text)
+    label.setObjectName(name)
+    label.setAlignment(Qt.AlignCenter)
+    label.setWordWrap(True)
+    return label
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Foldorg — Organize More. Stress Less.")
-        # Start as a regular, centered desktop window rather than filling most
-        # of the display. The standard Windows title bar keeps maximize enabled.
-        self.resize(1100, 720)
-        self.setMinimumSize(900, 620)
+        self.setWindowTitle("Foldorg")
+        self.resize(1040, 700)
+        self.setMinimumSize(820, 580)
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
-            available = screen.availableGeometry()
             frame = self.frameGeometry()
-            frame.moveCenter(available.center())
+            frame.moveCenter(screen.availableGeometry().center())
             self.move(frame.topLeft())
 
         self.store = SettingsStore()
         self.settings = self.store.load()
-        self.current_folder: str | None = None
-        self.latest_results: dict | None = None
-        self.scan_thread: QThread | None = None
-        self.scan_worker: ScanWorker | None = None
-        self.undo_state = load_undo_state(str(self.store.undo_path))
+        self.history = load_history(str(self.store.undo_path))
+        self.folder: str | None = None
+        self.results: dict | None = None
+        self.moves: list[dict] = []
+        self.task: BackgroundTask | None = None
+        self.cancel_event = Event()
+        self.moving = False
 
-        self._build_ui()
-        self._load_styles()
-        self._refresh_undo_button()
-        self._set_empty_state()
+        apply_theme(self.settings["dark_theme"])
+        self.stack = QStackedWidget()
+        self.home_page = self._build_home()
+        self.loading_page = self._build_loading()
+        self.preview_page = self._build_preview()
+        self.done_page = self._build_history()
+        for page in (self.home_page, self.loading_page, self.preview_page, self.done_page):
+            self.stack.addWidget(page)
+        self.setCentralWidget(self.stack)
+        self.show_home()
 
-    def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        outer = QVBoxLayout(central)
-        outer.setContentsMargins(28, 22, 28, 22)
-        outer.setSpacing(16)
+    # Screens
 
-        header = QHBoxLayout()
-        brand_column = QVBoxLayout()
-        brand = QLabel("Foldorg")
-        brand.setObjectName("brandTitle")
-        tagline = QLabel("Organize More. Stress Less.")
-        tagline.setObjectName("brandTagline")
-        brand_column.addWidget(brand)
-        brand_column.addWidget(tagline)
-        header.addLayout(brand_column)
-        header.addStretch()
+    def _logo(self, height: int) -> QLabel:
+        label = QLabel()
+        pixmap = QPixmap(str(RESOURCES / "logo.png"))
+        if not pixmap.isNull():
+            ratio = self.devicePixelRatioF()
+            pixmap = pixmap.scaledToHeight(int(height * ratio), Qt.SmoothTransformation)
+            pixmap.setDevicePixelRatio(ratio)
+            label.setPixmap(pixmap)
+        label.setAlignment(Qt.AlignCenter)
+        return label
 
-        self.undo_button = QPushButton("Undo last apply")
-        self.undo_button.setObjectName("secondaryButton")
-        self.undo_button.clicked.connect(self.undo_last_apply)
-        self.settings_button = QPushButton("Settings")
-        self.settings_button.setObjectName("secondaryButton")
-        self.settings_button.clicked.connect(self.open_settings)
-        header.addWidget(self.undo_button)
-        header.addWidget(self.settings_button)
-        outer.addLayout(header)
-
-        folder_frame = QFrame()
-        folder_frame.setObjectName("folderCard")
-        folder_layout = QVBoxLayout(folder_frame)
-        folder_layout.setContentsMargins(18, 16, 18, 16)
-        folder_layout.setSpacing(10)
-        folder_top = QHBoxLayout()
-        folder_label = QLabel("Selected folder")
-        folder_label.setObjectName("sectionTitle")
-        self.scan_status = QLabel("Choose a folder to begin")
-        self.scan_status.setObjectName("statusPill")
-        folder_top.addWidget(folder_label)
-        folder_top.addStretch()
-        folder_top.addWidget(self.scan_status)
-        folder_layout.addLayout(folder_top)
-
-        folder_row = QHBoxLayout()
-        self.folder_path = QLineEdit()
-        self.folder_path.setReadOnly(True)
-        self.folder_path.setPlaceholderText("Browse to choose a folder…")
-        self.browse_button = QPushButton("Browse")
-        self.browse_button.clicked.connect(self.choose_folder)
-        folder_row.addWidget(self.folder_path, 1)
-        folder_row.addWidget(self.browse_button)
-        folder_layout.addLayout(folder_row)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(6)
-        self.progress_bar.hide()
-        folder_layout.addWidget(self.progress_bar)
-        self.progress_label = QLabel("")
-        self.progress_label.setObjectName("mutedText")
-        self.progress_label.hide()
-        folder_layout.addWidget(self.progress_label)
-        outer.addWidget(folder_frame)
-
-        metrics = QGridLayout()
-        metrics.setHorizontalSpacing(12)
-        self.files_card = MetricCard("Files found")
-        self.folders_card = MetricCard("Folders found")
-        self.size_card = MetricCard("Total size")
-        self.duplicates_card = MetricCard("Duplicate groups")
-        metrics.addWidget(self.files_card, 0, 0)
-        metrics.addWidget(self.folders_card, 0, 1)
-        metrics.addWidget(self.size_card, 0, 2)
-        metrics.addWidget(self.duplicates_card, 0, 3)
-        outer.addLayout(metrics)
-
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.overview_page = self._build_overview_page()
-        self.files_page = self._build_files_page()
-        self.tabs.addTab(self.overview_page, "Overview")
-        self.tabs.addTab(self.files_page, "Files")
-        outer.addWidget(self.tabs, 1)
-
-
-    def _build_overview_page(self):
+    def _build_home(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(10, 18, 10, 10)
-        layout.setSpacing(12)
-        self.overview_title = QLabel("Welcome to Foldorg")
-        self.overview_title.setObjectName("pageTitle")
-        self.overview_text = QLabel("Choose a folder to scan.")
-        self.overview_text.setObjectName("mutedText")
-        self.overview_text.setWordWrap(True)
-        layout.addWidget(self.overview_title)
-        layout.addWidget(self.overview_text)
+        layout.setContentsMargins(24, 18, 24, 18)
+
+        top = QHBoxLayout()
+        top.addStretch()
+        self.dark_checkbox = QCheckBox("Dark theme")
+        self.dark_checkbox.setChecked(self.settings["dark_theme"])
+        self.dark_checkbox.toggled.connect(self.set_dark_theme)
+        top.addWidget(self.dark_checkbox)
+        top.addSpacing(12)
+        top.addWidget(_button("Settings", self.open_settings, "secondary"))
+        layout.addLayout(top)
+
+        layout.addStretch(2)
+        layout.addWidget(self._logo(130))
+        layout.addWidget(_label("Foldorg", "title"))
+        layout.addWidget(_label("Organize More. Stress Less.", "muted"))
+        layout.addSpacing(26)
+        layout.addWidget(_button("Browse folder", self.choose_folder, "large"), 0, Qt.AlignCenter)
+        layout.addSpacing(10)
+        layout.addWidget(_label(
+            f"Up to {MAX_FOLDER_FILES:,} files at a time. For bigger folders, pick a subfolder.",
+            "muted",
+        ))
+        layout.addStretch(3)
+        return page
+
+    def _build_loading(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(80, 24, 80, 24)
+        layout.addStretch()
+        layout.addWidget(self._logo(80))
+        layout.addSpacing(16)
+        self.loading_title = _label(name="heading")
+        layout.addWidget(self.loading_title)
+        layout.addSpacing(14)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(12)
+        layout.addWidget(self.progress_bar)
+        self.loading_status = _label(name="muted")
+        layout.addWidget(self.loading_status)
+        layout.addSpacing(18)
+        self.cancel_button = _button("Cancel", self.cancel, "secondary")
+        layout.addWidget(self.cancel_button, 0, Qt.AlignCenter)
         layout.addStretch()
         return page
 
-    def _build_files_page(self):
+    def _build_preview(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(6, 12, 6, 6)
-        self.files_table = QTableWidget(0, 6)
-        self.files_table.setHorizontalHeaderLabels(["Name", "Type", "Size", "Created", "Modified", "Location"])
-        self._configure_table(self.files_table)
-        for column in range(5):
-            self.files_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
-        self.files_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
-        layout.addWidget(self.files_table)
-        return page
+        layout.setContentsMargins(28, 22, 28, 22)
+        layout.setSpacing(8)
+        heading = QLabel("Your plan")
+        heading.setObjectName("heading")
+        layout.addWidget(heading)
+        self.plan_summary = QLabel()
+        self.plan_summary.setObjectName("muted")
+        self.plan_summary.setWordWrap(True)
+        layout.addWidget(self.plan_summary)
+        self.plan_note = QLabel()
+        self.plan_note.setObjectName("warning")
+        self.plan_note.setWordWrap(True)
+        layout.addWidget(self.plan_note)
 
-    @staticmethod
-    def _configure_table(table):
-        table.setAlternatingRowColors(True)
-        table.setWordWrap(False)
-        table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        table.verticalHeader().setVisible(False)
-        table.setSortingEnabled(False)
-
-    def _load_styles(self):
-        style_path = Path(__file__).resolve().parents[2] / "resources" / "styles.qss"
-        try:
-            self.setStyleSheet(style_path.read_text(encoding="utf-8"))
-        except OSError:
-            pass
-
-    def _set_empty_state(self):
-        self.files_card.set_value("—")
-        self.folders_card.set_value("—")
-        self.size_card.set_value("—")
-        self.duplicates_card.set_value("—")
-        self.scan_status.setText("Ready")
-        self.overview_title.setText("Welcome to Foldorg")
-        self.overview_text.setText("Choose a folder. Foldorg scans it automatically.")
-
-    def choose_folder(self):
-        selected = QFileDialog.getExistingDirectory(
-            self, "Select a folder to scan", self.current_folder or str(Path.home())
-        )
-        if not selected:
-            return
-        self.current_folder = str(Path(selected).resolve())
-        self.folder_path.setText(self.current_folder)
-        self.start_scan()
-
-    def start_scan(self):
-        if not self.current_folder:
-            return
-        if self.scan_thread is not None:
-            return
-
-        self.latest_results = None
-        self.browse_button.setEnabled(False)
-        self.settings_button.setEnabled(False)
-        self.scan_status.setText("Scanning…")
-        self.progress_bar.show()
-        self.progress_label.setText("Starting scan…")
-        self.progress_label.show()
-        self.overview_title.setText("Scanning your folder")
-        self.overview_text.setText("Scanning files…")
-        self.duplicates_card.set_value("…")
-
-        thread = QThread(self)
-        worker = ScanWorker(self.current_folder, self.settings.copy())
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_scan_progress)
-        worker.completed.connect(self._on_scan_completed)
-        worker.failed.connect(self._on_scan_failed)
-        worker.completed.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.completed.connect(worker.deleteLater)
-        worker.failed.connect(worker.deleteLater)
-        thread.finished.connect(self._on_scan_thread_finished)
-        thread.finished.connect(thread.deleteLater)
-
-        self.scan_thread = thread
-        self.scan_worker = worker
-        thread.start()
-
-    def _on_scan_progress(self, message: str):
-        self.progress_label.setText(message)
-
-    def _on_scan_thread_finished(self):
-        self.scan_thread = None
-        self.scan_worker = None
-        self.browse_button.setEnabled(True)
-        self.settings_button.setEnabled(True)
-        self.progress_bar.hide()
-        self.progress_label.hide()
-
-    def _on_scan_failed(self, message: str):
-        self.scan_status.setText("Scan failed")
-        self.overview_title.setText("Unable to scan this folder")
-        self.overview_text.setText(message)
-        self.duplicates_card.set_value("—")
-        QMessageBox.critical(self, "Foldorg scan error", message)
-
-    def _on_scan_completed(self, results: dict):
-        self.latest_results = results
-        inventory = results["inventory"]
-        duplicates = results.get("duplicates")
-        taxonomy = results.get("taxonomy")
-
-        self.scan_status.setText("Scan complete")
-        self.files_card.set_value(f'{inventory["file_count"]:,}')
-        self.folders_card.set_value(f'{inventory["folder_count"]:,}')
-        self.size_card.set_value(format_size(inventory["total_bytes"]))
-        self.duplicates_card.set_value(
-            f'{duplicates["duplicate_group_count"]:,}' if duplicates is not None else "Off"
-        )
-        self._populate_files(inventory["files"])
-        self._rebuild_analysis_tabs(results)
-
-        self.overview_title.setText("Scan complete")
-        summary_parts = []
-        if duplicates is not None:
-            group_count = duplicates["duplicate_group_count"]
-            summary_parts.append(
-                f"{group_count} duplicate group{'s' if group_count != 1 else ''}"
-            )
-        if taxonomy is not None:
-            move_count = taxonomy["move_count"]
-            summary_parts.append(
-                f"{move_count} taxonomy suggestion{'s' if move_count != 1 else ''}"
-            )
-        self.overview_text.setText(" · ".join(summary_parts) if summary_parts else "File inventory ready.")
-        self.tabs.setCurrentIndex(0)
-
-    def _populate_files(self, files: list[dict]):
-        self.files_table.setSortingEnabled(False)
-        self.files_table.setRowCount(len(files))
-        for row, record in enumerate(files):
-            values = [
-                record["name"], record["file_type"], format_size(record["size_bytes"]),
-                record["created_at"], record["modified_at"], record["relative_path"],
-            ]
-            for column, value in enumerate(values):
-                self.files_table.setItem(row, column, QTableWidgetItem(str(value)))
-        self.files_table.setSortingEnabled(True)
-
-    def _rebuild_analysis_tabs(self, results: dict):
-        while self.tabs.count() > 2:
-            widget = self.tabs.widget(2)
-            self.tabs.removeTab(2)
-            widget.deleteLater()
-        if results.get("duplicates") is not None:
-            self.tabs.addTab(self._build_duplicates_page(results["duplicates"]), "Duplicates")
-        if results.get("taxonomy") is not None:
-            self.tabs.addTab(self._build_taxonomy_page(results["taxonomy"]), "Taxonomy")
-
-    def _build_duplicates_page(self, result: dict):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(6, 12, 6, 6)
-        intro = QLabel(
-            f'{result["duplicate_group_count"]} groups · '
-            f'{result["duplicate_file_count"]} matching files'
-        )
-        intro.setObjectName("mutedText")
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-
-        table = QTableWidget(0, 4)
-        table.setHorizontalHeaderLabels(["Group", "File", "Size", "Location"])
-        self._configure_table(table)
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        rows = [(group, relative_path) for group in result["groups"] for relative_path in group["files"]]
-        table.setRowCount(len(rows))
-        for row, (group, relative_path) in enumerate(rows):
-            values = [group["group_id"], Path(relative_path).name, format_size(group["size_bytes"]), relative_path]
-            for column, value in enumerate(values):
-                table.setItem(row, column, QTableWidgetItem(str(value)))
-        layout.addWidget(table, 1)
-        if result["hash_errors"]:
-            warning = QLabel(
-                f'{len(result["hash_errors"])} candidate file(s) could not be hashed because '
-                "they were inaccessible or changed during scanning."
-            )
-            warning.setObjectName("warningText")
-            warning.setWordWrap(True)
-            layout.addWidget(warning)
-        return page
-
-    def _build_taxonomy_page(self, result: dict):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(6, 12, 6, 6)
-        intro = QLabel(
-            f'{result["move_count"]} moves ready · '
-            f'{result["conflict_count"]} conflicts · '
-            f'{result["uncategorized_count"]} uncategorized'
-        )
-        intro.setObjectName("mutedText")
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-
-        table = QTableWidget(0, 4)
-        table.setHorizontalHeaderLabels(["Current location", "Category", "Suggested destination", "Status"])
-        self._configure_table(table)
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        rows = [(item, "Ready to review") for item in result["moves"]]
-        rows.extend((item, "Conflict — not proposed") for item in result["conflicts"])
-        table.setRowCount(len(rows))
-        for row, (item, status) in enumerate(rows):
-            values = [item["source"], item["category"], item["destination"], status]
-            for column, value in enumerate(values):
-                cell = QTableWidgetItem(str(value))
-                if status.startswith("Conflict"):
-                    cell.setToolTip(item["reason"])
-                table.setItem(row, column, cell)
-        layout.addWidget(table, 1)
-
-        if result["uncategorized"]:
-            unknown_label = QLabel(f'{len(result["uncategorized"])} files have unrecognized extensions.')
-            unknown_label.setObjectName("mutedText")
-            layout.addWidget(unknown_label)
-        if result["conflicts"]:
-            conflict_label = QLabel(f'{len(result["conflicts"])} moves skipped due to conflicts.')
-            conflict_label.setObjectName("warningText")
-            conflict_label.setWordWrap(True)
-            layout.addWidget(conflict_label)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)
+        self.tabs.tabBar().setExpanding(False)
+        self.compare_page = QWidget()
+        compare = QHBoxLayout(self.compare_page)
+        compare.setContentsMargins(0, 6, 0, 0)
+        compare.setSpacing(12)
+        self.before_tree = BeforeTree()
+        self.after_tree = AfterTree()
+        self.before_tree.selection_changed.connect(self._on_selection_changed)
+        compare.addWidget(self.before_tree)
+        compare.addWidget(self.after_tree)
+        self.duplicates_table = make_table(["Identical files", "Group"], (0,))
+        self.large_table = make_table(["Large file", "Size"], (0,))
+        layout.addWidget(self.tabs, 1)
+        hint = QLabel("Untick anything under Before that should not move.")
+        hint.setObjectName("muted")
+        layout.addWidget(hint)
 
         actions = QHBoxLayout()
+        actions.addWidget(_button("Start over", self.show_home, "secondary"))
+        actions.addWidget(_button("Why?", self.show_why, "secondary"))
         actions.addStretch()
-        review_button = QPushButton("Review & Apply")
-        review_button.setEnabled(bool(result["moves"]))
-        review_button.clicked.connect(lambda: self.review_taxonomy(result))
-        actions.addWidget(review_button)
+        self.taxonomy_button = _button("Turn on Taxonomy", self.turn_on_taxonomy)
+        actions.addWidget(self.taxonomy_button)
+        self.history_button = _button("Undo && History", self.open_history, "secondary")
+        actions.addWidget(self.history_button)
+        self.apply_button = _button("Apply Changes", self.apply_plan)
+        actions.addWidget(self.apply_button)
+        layout.addSpacing(6)
         layout.addLayout(actions)
         return page
 
-    def review_taxonomy(self, taxonomy_result: dict):
-        dialog = ReviewDialog(taxonomy_result, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        selected = dialog.selected_operations()
-        answer = QMessageBox.question(
-            self,
-            "Confirm approved file moves",
-            f"Foldorg is about to move {len(selected)} file(s) inside the selected folder.\n\n"
-            "No files will be deleted. Continue?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
-            return
-        try:
-            journal = apply_moves(self.current_folder, selected)
-            save_undo_state(str(self.store.undo_path), self.current_folder, journal)
-            self.undo_state = {"root": str(Path(self.current_folder).resolve()), "journal": journal}
-            self._refresh_undo_button()
-            QMessageBox.information(
-                self, "Foldorg",
-                f"Successfully applied {len(journal)} approved move(s). Foldorg will refresh the scan results now.",
-            )
-            self.start_scan()
-        except Exception as exc:
-            QMessageBox.critical(self, "Could not apply changes", str(exc))
+    def _build_history(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(80, 24, 80, 24)
+        layout.addStretch()
+        layout.addWidget(self._logo(80))
+        layout.addSpacing(12)
+        self.done_title = _label(name="title")
+        layout.addWidget(self.done_title)
+        self.done_text = _label(name="muted")
+        layout.addWidget(self.done_text)
+        layout.addSpacing(12)
+        self.history_list = QListWidget()
+        self.history_list.setSelectionMode(QAbstractItemView.NoSelection)
+        self.history_list.setFocusPolicy(Qt.NoFocus)
+        self.history_list.setMaximumHeight(170)
+        layout.addWidget(self.history_list)
+        layout.addSpacing(18)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.back_button = _button("Back to Review", self.back_to_review, "secondary")
+        self.undo_last_button = _button("Undo Last Operation", self.undo, "secondary")
+        self.undo_all_button = _button("Undo All", self.confirm_undo_all, "secondary")
+        for button in (self.back_button, self.undo_last_button, self.undo_all_button):
+            buttons.addWidget(button)
+        buttons.addWidget(_button("Organize another folder", self.show_home))
+        buttons.addStretch()
+        layout.addLayout(buttons)
+        layout.addStretch()
+        return page
 
-    def undo_last_apply(self):
-        state = self.undo_state or load_undo_state(str(self.store.undo_path))
-        if not state:
-            QMessageBox.information(self, "Nothing to undo", "There is no saved Foldorg move batch to undo.")
-            self._refresh_undo_button()
-            return
-        root = state.get("root")
-        journal = state.get("journal", [])
-        answer = QMessageBox.question(
-            self,
-            "Undo last apply",
-            f"Reverse the last Foldorg batch of {len(journal)} move(s)?\n\n"
-            f"Original folder: {root}\n\n"
-            "Undo will not overwrite files that now occupy an original location.",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
-            return
-        try:
-            removed_directories = undo_moves(root, journal)
-            clear_undo_state(str(self.store.undo_path))
-            self.undo_state = None
-            self._refresh_undo_button()
-            message = "Files restored to their original locations."
-            if removed_directories:
-                message += f" Removed {len(removed_directories)} empty folder(s) created by Foldorg."
-            elif not any(item.get("created_directories") for item in journal):
-                message += (
-                    " This undo record is from an older Foldorg version, so it does not identify "
-                    "which empty category folders were created. You can remove those empty folders "
-                    "manually once; future undos will clean up Foldorg-created empty folders."
-                )
-            QMessageBox.information(self, "Foldorg", message)
-            if self.current_folder and Path(self.current_folder).resolve() == Path(root).resolve():
-                self.start_scan()
-        except Exception as exc:
-            QMessageBox.critical(self, "Undo could not be completed", str(exc))
+    # Home
 
-    def _refresh_undo_button(self):
-        state = self.undo_state or load_undo_state(str(self.store.undo_path))
-        enabled = bool(state and state.get("journal"))
-        self.undo_button.setEnabled(enabled)
-        if enabled:
-            self.undo_button.setToolTip(
-                f'Undo {len(state["journal"])} move(s) from {state.get("root", "the previous folder")}'
-            )
-        else:
-            self.undo_button.setToolTip("No saved Foldorg move batch to undo.")
+    def show_home(self):
+        self.stack.setCurrentWidget(self.home_page)
+
+    def set_dark_theme(self, dark: bool):
+        self.settings["dark_theme"] = dark
+        self.store.save(self.settings)
+        apply_theme(dark)
 
     def open_settings(self):
-        dialog = SettingsDialog(self.settings, self)
+        try:
+            has_api_key = bool(load_api_key())
+        except Exception:
+            has_api_key = False
+        dialog = SettingsDialog(self.settings, self, has_api_key)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        updated = dialog.values()
-        if updated == self.settings:
-            return
-        self.settings = updated
+        try:
+            if dialog.api_key.text().strip():
+                save_api_key(dialog.api_key.text())
+            elif dialog.remove_key.isChecked():
+                delete_api_key()
+        except Exception as exc:
+            QMessageBox.critical(self, "API key not saved", str(exc))
+        values = dialog.values()
+        values["ai_model"] = values["ai_model"] or self.settings["ai_model"]
+        self.settings.update(values)
         self.store.save(self.settings)
-        if self.current_folder:
-            self.start_scan()
+
+    def choose_folder(self):
+        selected = QFileDialog.getExistingDirectory(
+            self, "Select a folder to organize", self.folder or str(Path.home())
+        )
+        if selected:
+            self.start_scan(selected)
+
+    # Loading
+
+    def _show_loading(self, title: str, message: str, busy: bool = False):
+        self.loading_title.setText(title)
+        self.loading_status.setText(message)
+        # A range of 0–0 animates the bar while the waiting time is unknown.
+        self.progress_bar.setRange(0, 0 if busy else 100)
+        self.progress_bar.setValue(0)
+        self.cancel_button.setVisible(True)
+        self.stack.setCurrentWidget(self.loading_page)
+
+    def _set_progress(self, value: int, message: str):
+        self.progress_bar.setValue(value)
+        self.loading_status.setText(message)
+
+    def cancel(self):
+        self.cancel_event.set()
+        if self.task is not None:
+            self.task.cancelled = True
+        self.show_home()
+
+    def start_scan(self, folder: str):
+        self.folder = str(Path(folder).resolve())
+        self.cancel_event = Event()
+        self._show_loading(f"Scanning “{Path(self.folder).name}”", "Starting…")
+        folder, settings, cancel_event = self.folder, dict(self.settings), self.cancel_event
+        self.task = BackgroundTask(
+            self,
+            lambda report: analyze_folder(folder, settings, report, cancel_event),
+            self._on_scanned,
+            self._on_scan_failed,
+            self._set_progress,
+        )
+
+    def _on_scan_failed(self, error: Exception):
+        self.show_home()
+        QMessageBox.warning(self, "Could not scan this folder", str(error))
+
+    def _on_scanned(self, results: dict):
+        self.results = results
+        files = results["inventory"]["files"]
+        try:
+            api_key = load_api_key()
+        except Exception:
+            api_key = None
+        if not api_key or not eligible_files(files):
+            self.show_plan(results["taxonomy"])
+            return
+        if len(eligible_files(files)) > AI_MAX_FILES:
+            self.show_plan(results["taxonomy"], f"AI naming handles up to {AI_MAX_FILES:,} files.")
+            return
+
+        folder, model = self.folder, self.settings["ai_model"]
+        dialog = ConfirmSendDialog(
+            len(eligible_files(files)),
+            lambda excerpts: build_payload(folder, files, excerpts),
+            model,
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.show_home()
+            return
+        if not dialog.use_ai:
+            self.show_plan(results["taxonomy"])
+            return
+
+        reviewed = dialog.payload
+        excerpts = dialog.excerpts.isChecked()
+        instructions = dialog.instructions.text().strip()
+
+        def ask_ai(report):
+            payload = reviewed or build_payload(folder, files, excerpts)
+
+            def before_batch(number, total):
+                # Stops further (billed) requests once the user cancels.
+                raise_if_cancelled(cancel_event)
+                report((number - 1) * 100 // total, f"Part {number} of {total}. This can take a while.")
+
+            response = request_plan_in_batches(api_key, model, payload, instructions, before_batch)
+            return build_ai_plan(folder, payload, response)
+
+        cancel_event = self.cancel_event
+        self._show_loading("Getting AI suggestions", "This can take a minute.", busy=True)
+        self.task = BackgroundTask(
+            self, ask_ai, self.show_plan, self._on_ai_failed,
+            lambda _value, message: self.loading_status.setText(message),
+        )
+
+    def _on_ai_failed(self, error: Exception):
+        QMessageBox.warning(self, "AI was not available", str(error))
+        self.show_plan(self.results["taxonomy"], "Showing suggestions by file type instead of AI.")
+
+    # Plan preview
+
+    def show_plan(self, plan: dict, note: str = ""):
+        self.plan = plan
+        self.moves = plan["moves"]
+        conflicts = plan["conflicts"]
+        if self.moves:
+            summary = plural(len(self.moves), "suggested change")
+        elif not eligible_files(self.results["inventory"]["files"]):
+            summary = "No files to organize in this folder"
+        elif plan is self.results["taxonomy"] and not self.settings["taxonomy"]:
+            summary = "Nothing to apply yet because Taxonomy is turned off"
         else:
-            self._set_empty_state()
+            summary = "Nothing to change. Files are already organized or of an unknown type."
+        if plan.get("naming_convention"):
+            summary += f' · Naming: {plan["naming_convention"]}'
+        if conflicts:
+            summary += f" · {len(conflicts)} skipped for safety"
+        self.plan_summary.setText(summary)
+        self.plan_summary.setToolTip(
+            "\n".join(f'{item["source"]}: {item["reason"]}' for item in conflicts[:20])
+        )
+        self.plan_note.setText(note)
+        self.plan_note.setVisible(bool(note))
+
+        self.tabs.clear()
+        self.tabs.addTab(self.compare_page, "Before / After")
+        self._add_duplicates_tab()
+        self._add_large_files_tab()
+        self.tabs.tabBar().setVisible(self.tabs.count() > 1)
+        self.before_tree.load(self.folder, self._paths(), self.moves)
+        self.taxonomy_button.setVisible(
+            plan is self.results["taxonomy"] and not self.settings["taxonomy"]
+            and bool(eligible_files(self.results["inventory"]["files"]))
+        )
+        # Undo is available only once changes have been applied to this folder.
+        self.history_button.setEnabled(bool(self._folder_history()))
+        self.stack.setCurrentWidget(self.preview_page)
+
+    def _paths(self) -> list[str]:
+        return [record["relative_path"] for record in self.results["inventory"]["files"]]
+
+    def turn_on_taxonomy(self):
+        self.settings["taxonomy"] = True
+        self.store.save(self.settings)
+        self.start_scan(self.folder)
+
+    def _on_selection_changed(self):
+        selected = self.before_tree.selected_moves()
+        self.after_tree.load(self.folder, self._paths(), selected)
+        self.apply_button.setEnabled(bool(selected))
+
+    def show_why(self):
+        used_ai = self.plan is not self.results["taxonomy"]
+        WhyDialog(used_ai, self.settings, self).exec()
+
+    def _fill(self, table, rows: list[tuple[str, str]]):
+        table.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                table.setItem(row, column, QTableWidgetItem(value))
+
+    def _add_duplicates_tab(self):
+        duplicates = self.results["duplicates"]
+        if not duplicates or not duplicates["groups"]:
+            return
+        self._fill(self.duplicates_table, [
+            (path, str(number))
+            for number, group in enumerate(duplicates["groups"], start=1)
+            for path in group["files"]
+        ])
+        self.tabs.addTab(self.duplicates_table, f'Duplicates ({duplicates["duplicate_file_count"]})')
+
+    def _add_large_files_tab(self):
+        large = self.results["large_files"]
+        if not large["files"] and not large["low_disk_space"]:
+            return
+        self._fill(self.large_table, [
+            (record["relative_path"], format_size(record["size_bytes"])) for record in large["files"]
+        ])
+        title = f'Large files ({large["large_file_count"]})'
+        if large["low_disk_space"]:
+            title += " · Low disk space"
+        self.tabs.addTab(self.large_table, title)
+
+    def _move_files(self, title: str, work, on_success, on_failure_page: QWidget):
+        """Move files off the UI thread; the window cannot be closed until it finishes."""
+        def succeeded(result):
+            self.moving = False
+            on_success(result)
+
+        def failed(error: Exception):
+            self.moving = False
+            # Some operations may have completed before the failure.
+            self.history = load_history(str(self.store.undo_path))
+            self._refresh_history()
+            self.stack.setCurrentWidget(on_failure_page)
+            QMessageBox.critical(self, "Could not move the files", str(error))
+
+        self.moving = True
+        self._show_loading(title, "Please keep Foldorg open.", busy=True)
+        self.cancel_button.setVisible(False)
+        self.task = BackgroundTask(self, lambda _report: work(), succeeded, failed)
+
+    def closeEvent(self, event):
+        if self.moving:
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+    def confirm_apply(self, count: int) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Apply Changes")
+        box.setText(f"Are you sure you want to move {plural(count, 'file')}?")
+        box.setInformativeText("You can undo this afterwards.")
+        apply = box.addButton("Apply Changes", QMessageBox.AcceptRole)
+        # Named before it is added so the secondary style applies.
+        back = QPushButton("Back to Review")
+        back.setObjectName("secondary")
+        box.addButton(back, QMessageBox.RejectRole)
+        box.setDefaultButton(back)
+        box.setEscapeButton(back)
+        box.exec()
+        return box.clickedButton() is apply
+
+    def apply_plan(self):
+        selected = self.before_tree.selected_moves()
+        if not selected or not self.confirm_apply(len(selected)):
+            return
+        folder, undo_path = self.folder, str(self.store.undo_path)
+
+        def work():
+            journal = apply_moves(folder, selected)
+            entry = {
+                "root": folder,
+                "applied_at": datetime.now().isoformat(timespec="seconds"),
+                "journal": journal,
+            }
+            history = load_history(undo_path) + [entry]
+            save_history(undo_path, history)
+            return history
+
+        def done(history):
+            self.history = history
+            moved = len(history[-1]["journal"])
+            self._show_history("All done", f"{plural(moved, 'file')} organized.")
+
+        self._move_files("Applying changes", work, done, self.preview_page)
+
+    # Undo and history
+
+    def _folder_history(self) -> list[dict]:
+        folder = os.path.normcase(self.folder or "")
+        return [entry for entry in self.history if os.path.normcase(entry["root"]) == folder]
+
+    def _refresh_history(self):
+        entries = self._folder_history()
+        self.history_list.clear()
+        for number, entry in reversed(list(enumerate(entries, 1))):
+            when = entry.get("applied_at", "").replace("T", " ")[:16]
+            self.history_list.addItem(
+                f"{number}.  {plural(len(entry['journal']), 'file')} moved   {when}"
+            )
+        self.history_list.setVisible(bool(entries))
+        self.undo_last_button.setEnabled(bool(entries))
+        self.undo_all_button.setEnabled(bool(entries))
+
+    def _show_history(self, title: str, message: str, can_go_back: bool = False):
+        self.done_title.setText(title)
+        self.done_text.setText(message)
+        self.back_button.setVisible(can_go_back)
+        self._refresh_history()
+        self.stack.setCurrentWidget(self.done_page)
+
+    def open_history(self):
+        self._show_history("Undo & History", f"Changes applied to “{Path(self.folder).name}”", True)
+
+    def back_to_review(self):
+        self.stack.setCurrentWidget(self.preview_page)
+
+    def confirm_undo_all(self):
+        count = len(self._folder_history())
+        answer = QMessageBox.question(
+            self,
+            "Undo All",
+            f"Undo all {plural(count, 'operation')} on this folder?\n\n{self.folder}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes:
+            self.undo(everything=True)
+
+    def undo(self, everything: bool = False):
+        entries = self._folder_history()
+        if not entries:
+            return
+        # Newest first, saving after each so a failure leaves an accurate history.
+        targets = entries[::-1] if everything else entries[-1:]
+        history, undo_path = list(self.history), str(self.store.undo_path)
+
+        def work():
+            for entry in targets:
+                undo_moves(entry["root"], entry["journal"])
+                history.remove(entry)
+                save_history(undo_path, history)
+            return history
+
+        def done(remaining):
+            self.history = remaining
+            message = "Your files and folders are back the way they were."
+            if self._folder_history():
+                message = "The last operation was undone."
+            self._show_history("Changes undone", message)
+
+        self._move_files("Undoing changes", work, done, self.done_page)
