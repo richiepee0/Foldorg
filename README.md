@@ -2,16 +2,17 @@
 
 **Organize More. Stress Less.**
 
-Foldorg is a local-first Windows desktop application prototype for making cluttered folders easier to understand and organize. It uses a PySide6 interface and a modular Python backend.
+Foldorg is an AI-assisted Windows desktop app that turns a cluttered folder into a clear, consistently named structure. OpenAI acts as the planning agent: from the file details you agree to send, it proposes a naming convention, folders, and file names. The Python app does everything else: it scans, finds duplicates, validates each suggestion, shows a before-and-after preview, and moves files only when you confirm.
 
-The current version focuses on a small set of predictable, reviewable operations:
+AI is optional. Without an OpenAI API key, Foldorg sorts files by type and runs entirely on your computer.
 
-- Build a file inventory whenever a user selects a folder.
-- Optionally identify exact duplicate files using SHA-256 content hashes.
-- Optionally classify files into folders using deterministic extension-to-category rules.
-- Combine Duplicate Detection and Taxonomy results in a single scan.
-- Preview and approve proposed file moves before applying them.
-- Keep a record of the latest successful move batch so it can be undone.
+How it works:
+
+- **Scan:** choose a folder and Foldorg builds the file inventory.
+- **Analyze:** find exact duplicates and sort by file type, locally.
+- **Plan:** optionally let OpenAI propose names and folders.
+- **Review:** compare the folder before and after, and untick anything that should stay.
+- **Apply or undo:** confirm the changes, and reverse them later if needed.
 
 > **Project status:** Early working prototype / active development. This repository is intended to demonstrate product thinking, desktop application architecture, Python engineering, and safe local file processing. It is not yet a production-ready file-management product.
 
@@ -19,17 +20,20 @@ The current version focuses on a small set of predictable, reviewable operations
 
 | Feature | Current behavior |
 |---|---|
-| Automatic folder scan | Selecting a folder starts the scan; there is no separate Scan button. Users can cancel an active scan. |
+| Automatic folder scan | Browsing to a folder starts the scan; a progress bar shows status and the user can cancel. |
+| Folder size limit | Up to 5,000 files per run (AI naming: 1,000); larger folders are rejected with a message. |
+| Themes | Light (default) or dark, chosen with a checkbox on the home screen. |
 | File inventory | Collects file name, extension, type, size, relative path, and timestamps where available. |
+| Large files | Lists files of 100 MB or more, largest first, and warns when the drive has less than 10% free space. |
 | Duplicate Detection | Optional SHA-256 analysis; files are first grouped by size to reduce unnecessary hashing. |
 | Taxonomy | Optional deterministic extension mapping, such as `.pptx` → `Presentations`, `.png` → `Images`, and `.mp3` → `Audio`. |
-| Combined analysis | Both optional analyses run independently and their results are displayed together. |
-| No optional analyses | Foldorg still performs and displays the baseline inventory. |
-| Review and apply | Taxonomy moves are displayed for user review and approval before files are moved. |
-| Undo | Reverses the latest successful move batch and removes only recorded, Foldorg-created directories that are still empty. |
-| Persistent settings | Saves the two analysis preferences between sessions. |
+| AI planning (OpenAI) | Optional. Proposes a naming convention, folders, and file names through the OpenAI API, using your own key. |
+| Why? | Explains in plain language how duplicates and file types are handled. |
+| Review and apply | Before and after folder trees; users untick files or folders, then confirm. Folders emptied by the moves are removed. |
+| Undo & History | Undoes the last operation or all operations on a folder, restoring the folders they removed. |
+| Persistent settings | Saves analysis options, the AI model, and the theme between sessions. |
 
-Duplicate Detection reports files; it does not delete them. Unknown file extensions are shown as uncategorized and are not moved automatically. Existing destination conflicts are flagged rather than overwritten or silently renamed.
+Duplicate Detection reports files; it does not delete them. Files with unknown extensions stay where they are. Existing destination conflicts are skipped rather than overwritten or silently renamed.
 
 ## Screenshots
 
@@ -39,25 +43,18 @@ Screenshots will be added here after the UI has been finalized and captured with
 
 ```mermaid
 flowchart TD
-    U[User selects a folder] --> UI[PySide6 desktop UI]
-    UI --> C[Scan controller / worker]
-    C --> S[File inventory scanner]
-    S --> D{Duplicate Detection enabled?}
-    D -- Yes --> H[SHA-256 duplicate detector]
-    D -- No --> N[Skip duplicate analysis]
-    H --> P[Combined scan results]
-    N --> T{Taxonomy enabled?}
-    T -- Yes --> X[Extension-based taxonomy engine]
-    T -- No --> R[Baseline inventory results]
-    X --> P
-    R --> P
-    P --> V[Review proposed taxonomy moves]
-    V --> A[User approval]
-    A --> F[Validated file operations]
-    F --> J[Undo journal]
+    U[User selects a folder] --> S[Local scan, duplicates, file-type sorting]
+    S --> Q{Use AI?}
+    Q -- No --> P[Before / after preview]
+    Q -- Yes --> O[OpenAI proposes names and folders]
+    O --> V[Python validates every suggestion]
+    V --> P
+    P --> C[User confirms]
+    C --> F[Validated file operations]
+    F --> H[Undo history]
 ```
 
-The application is local-first. The current implementation does **not** require a cloud backend, remote API, or AI model. Duplicate detection and extension-based taxonomy are deterministic tasks, so they are implemented locally in Python. A local AI integration may be added later for more advanced semantic organization suggestions.
+Scanning, duplicate detection, taxonomy, and file operations run locally in Python and need no account. OpenAI is called only if you select **Use AI**. You can review and exclude data before it is sent. Its reply is treated as untrusted: it cannot delete or overwrite files, change extensions, or move anything outside the selected folder.
 
 See [docs/architecture.md](docs/architecture.md) for component responsibilities, data flow, and safety boundaries.
 
@@ -65,6 +62,8 @@ See [docs/architecture.md](docs/architecture.md) for component responsibilities,
 
 - **Language:** Python
 - **Desktop UI:** PySide6 / Qt
+- **AI:** OpenAI Responses API with a strict JSON schema; API key stored with `keyring`
+- **Packaging:** PyInstaller and Inno Setup
 - **File analysis:** Python standard library, including `hashlib`, `pathlib`, and filesystem APIs
 - **Settings and operation state:** JSON files in the user's application data directory
 - **Tests:** Python `unittest`
@@ -82,7 +81,7 @@ See [docs/architecture.md](docs/architecture.md) for component responsibilities,
 
 ```powershell
 git clone https://github.com/richiepee0/Foldorg.git
-cd foldorg-desktop
+cd Foldorg
 ```
 
 ### 2. Create and activate a virtual environment
@@ -114,7 +113,20 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Foldorg opens in a normal, resizable desktop window. Selecting a folder using **Browse** starts the scan automatically.
+Foldorg opens in a normal, resizable desktop window. Choosing a folder with **Browse folder** starts the scan automatically, then shows a plan to approve.
+
+## Build the Windows installer
+
+Users only need `FoldorgSetup.exe`; they do not need Python or an API key. To build it, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) once, then run:
+
+```powershell
+pip install pyinstaller
+python -m PyInstaller --noconfirm --clean --windowed --name Foldorg --icon "$PWD\resources\foldorg.ico" --specpath build --add-data "$PWD\resources;resources" main.py
+Copy-Item docs\user-guide.md "dist\Foldorg\READ ME FIRST.txt"
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\foldorg.iss
+```
+
+Share `dist\FoldorgSetup.exe`. See the [user guide](docs/user-guide.md) for installation steps.
 
 ## Run the tests
 
@@ -124,16 +136,20 @@ The core tests use Python's standard `unittest` framework:
 python -m unittest discover -s tests -v
 ```
 
-The tests cover inventory scanning, content-based duplicate detection, deterministic taxonomy mappings, apply/undo behavior, and cleanup safeguards for created directories.
+The tests cover inventory scanning, content-based duplicate detection, deterministic taxonomy mappings, apply/undo behavior, folder cleanup, and the handling of AI requests and replies using simulated responses.
 
 ## Safety and privacy design
 
-- File analysis runs locally; the current version does not send file metadata or contents to a remote service.
+- Scanning, duplicate detection, and taxonomy run locally and send nothing.
+- Data goes to OpenAI only when you select **Use AI** or **Send to OpenAI**: the folder's own name, relative file paths, sizes, modified dates, your instructions, and, if you opt in, short text excerpts. You can exclude files first. Do not send confidential data without permission.
+- The OpenAI API key is stored in Windows Credential Manager, not in project or settings files.
+- AI suggestions are checked for unsafe paths, invalid Windows names, changed extensions, and existing destinations before you review them.
 - The scanner inventories metadata; it does not read document contents for taxonomy or duplicate detection.
 - Duplicate Detection hashes file contents only for same-size candidates.
 - Duplicate files are reported, never automatically deleted.
 - Taxonomy creates suggestions; files are moved only after explicit user approval.
 - File operations validate paths and destination conflicts before applying changes.
+- Applying removes folders that the moves leave empty; undo recreates them.
 - Undo restores files and removes only directories recorded as created by the corresponding apply operation, and only when they remain empty.
 - Do not test early builds against important personal folders. Use a disposable test folder with copies of files.
 
@@ -144,10 +160,12 @@ For security concerns, see [SECURITY.md](SECURITY.md).
 - Taxonomy uses a fixed extension mapping; it does not infer meaning from document contents.
 - Unknown extensions remain uncategorized.
 - Duplicate Detection identifies exact content matches, not visually similar images or semantically similar documents.
-- The current undo system retains the latest successful move batch rather than a complete multi-session history.
+- Undo runs newest first. If a moved file has since been renamed or deleted, that operation and any older ones cannot be undone automatically.
 - Large folders and large files may take time to hash; users can cancel a scan cooperatively during folder traversal and SHA-256 hashing.
-- The application has not yet been packaged into a signed Windows installer.
-- The optional local AI integration is a future extension, not part of the current working feature set.
+- The Windows installer is not code-signed, so Windows shows a warning the first time it runs.
+- AI planning handles up to 1,000 files, sent in groups of 200.
+- AI planning is tested with simulated responses and has not yet been verified against the live OpenAI API.
+- A crash or power loss while files are moving is not recovered automatically; unfinished files remain in a `.foldorg_staging_…` folder.
 
 ## Roadmap
 

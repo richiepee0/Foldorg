@@ -28,4 +28,4 @@ Existing destination files and ambiguous destination collisions are surfaced as 
 
 ## Keep user state out of the repository
 
-Preferences and the latest undo journal are stored in the operating system's application data directory. Runtime state, user data, virtual environments, and local logs must not be committed to Git.
+Preferences and the undo history are stored in the operating system's application data directory. Runtime state, user data, virtual environments, and local logs must not be committed to Git.
