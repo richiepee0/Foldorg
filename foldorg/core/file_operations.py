@@ -118,6 +118,13 @@ def apply_moves(root_folder: str, operations: list[dict]) -> list[dict]:
         # undo can distinguish Foldorg-created folders from pre-existing folders.
         if journal:
             journal[0]["created_directories"] = created_directories
+        # Tidy up folders the moves left empty; undo recreates them.
+        _remove_empty_directories(root, [
+            parent.relative_to(root).as_posix()
+            for item in completed
+            for parent in item["source"].parents
+            if root in parent.parents
+        ])
         return journal
 
     except Exception:
@@ -196,29 +203,25 @@ def undo_moves(root_folder: str, journal: list[dict]) -> list[str]:
     return _remove_empty_directories(root, created_directories)
 
 
-def save_undo_state(state_path: str, root_folder: str, journal: list[dict]) -> None:
+def save_history(state_path: str, history: list[dict]) -> None:
+    """Persist applied operations, oldest first, so each can be undone later."""
     path = Path(state_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps({"root": str(Path(root_folder).resolve()), "journal": journal}, indent=2),
-        encoding="utf-8",
-    )
+    temporary.write_text(json.dumps({"history": history}, indent=2), encoding="utf-8")
     temporary.replace(path)
 
 
-def load_undo_state(state_path: str) -> dict | None:
-    path = Path(state_path)
-    if not path.exists():
-        return None
+def load_history(state_path: str) -> list[dict]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not isinstance(data.get("journal"), list) or not data["journal"]:
-            return None
-        return data
+        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return None
-
-
-def clear_undo_state(state_path: str) -> None:
-    Path(state_path).unlink(missing_ok=True)
+        return []
+    if not isinstance(data, dict):
+        return []
+    # Earlier versions saved a single operation rather than a list.
+    entries = data.get("history", [data])
+    return [
+        entry for entry in entries
+        if isinstance(entry, dict) and entry.get("root") and entry.get("journal")
+    ]

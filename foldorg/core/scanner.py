@@ -16,7 +16,7 @@ def _iso_timestamp(value: float) -> str:
         return "Unavailable"
 
 def scan_folder(folder_path: str, progress_callback: ProgressCallback | None = None,
-                cancel_event: Event | None = None) -> dict:
+                cancel_event: Event | None = None, max_files: int | None = None) -> dict:
     """Inventory file metadata only; cancellation is checked during traversal."""
     root = Path(folder_path).expanduser().resolve()
     if not root.exists() or not root.is_dir():
@@ -64,6 +64,12 @@ def scan_folder(folder_path: str, progress_callback: ProgressCallback | None = N
                 })
             except (OSError, PermissionError, ValueError):
                 skipped_items += 1
+            # Stop early so a huge folder is rejected without walking all of it.
+            if max_files is not None and len(records) > max_files:
+                raise ValueError(
+                    f"This folder has more than {max_files} files. "
+                    "Choose a smaller folder or one of its subfolders."
+                )
     raise_if_cancelled(cancel_event)
     records.sort(key=lambda item: (item["relative_path"].casefold(), item["relative_path"]))
     extension_counts: dict[str, int] = {}

@@ -18,6 +18,7 @@ dist/
 *.egg-info/
 
 # IDE/editor files
+.history/
 .vscode/
 .idea/
 *.swp
