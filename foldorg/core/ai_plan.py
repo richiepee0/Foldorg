@@ -1,30 +1,18 @@
 """Turn an AI response into safe, reviewable moves. The response is treated as untrusted."""
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
-_INVALID_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL",
-                   *(f"COM{n}" for n in range(1, 10)), *(f"LPT{n}" for n in range(1, 10))}
+from foldorg.core.naming import valid_component
+
 MAX_FOLDER_DEPTH = 3
 MAX_PATH_LENGTH = 250
 
 
-def _valid_component(name: str) -> bool:
-    return (
-        0 < len(name) <= 150
-        and not _INVALID_CHARACTERS.search(name)
-        and not name.startswith((".", " ", "~$"))
-        and not name.endswith((".", " "))
-        and name.split(".")[0].strip().upper() not in _RESERVED_NAMES
-    )
-
-
 def _problem(root: Path, source: str, folders: list[str], name: str) -> str | None:
-    if len(folders) > MAX_FOLDER_DEPTH or not all(_valid_component(part) for part in folders):
+    if len(folders) > MAX_FOLDER_DEPTH or not all(valid_component(part) for part in folders):
         return "The proposed folder is not a safe Windows folder name."
-    if not _valid_component(name):
+    if not valid_component(name):
         return "The proposed file name is not a safe Windows file name."
     if Path(name).suffix.casefold() != Path(source).suffix.casefold():
         return "The file extension would change."
@@ -33,7 +21,8 @@ def _problem(root: Path, source: str, folders: list[str], name: str) -> str | No
         return "The proposed path is too long for Windows."
     if root not in destination.resolve().parents:
         return "The proposed path is outside the selected folder."
-    if destination.exists():
+    # A change of capitals only finds the file itself at the destination.
+    if destination.exists() and destination.relative_to(root).as_posix().casefold() != source.casefold():
         return "A file or folder already exists there."
     if any(parent.is_file() for parent in destination.parents if root in parent.parents):
         return "A file occupies the proposed folder path."

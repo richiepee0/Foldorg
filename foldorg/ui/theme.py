@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 RESOURCES = Path(__file__).resolve().parents[2] / "resources"
+LARGE_FILE_COLOR = "#e5484d"  # readable on both themes
 
 _LIGHT = {
     "window": "#ffffff", "surface": "#f5f6f3", "border": "#dde2dc", "text": "#1f2a24",

@@ -9,7 +9,7 @@ AI is optional. Without an OpenAI API key, Foldorg sorts files by type and runs 
 How it works:
 
 - **Scan:** choose a folder and Foldorg builds the file inventory.
-- **Analyze:** find exact duplicates and sort by file type, locally.
+- **Analyze:** tidy file names, set extra duplicate copies aside, and sort by file type, all locally.
 - **Plan:** optionally let OpenAI propose names and folders.
 - **Review:** compare the folder before and after, and untick anything that should stay.
 - **Apply or undo:** confirm the changes, and reverse them later if needed.
@@ -24,16 +24,19 @@ How it works:
 | Folder size limit | Up to 5,000 files per run (AI naming: 1,000); larger folders are rejected with a message. |
 | Themes | Light (default) or dark, chosen with a checkbox on the home screen. |
 | File inventory | Collects file name, extension, type, size, relative path, and timestamps where available. |
-| Large files | Lists files of 100 MB or more, largest first, and warns when the drive has less than 10% free space. |
-| Duplicate Detection | Optional SHA-256 analysis; files are first grouped by size to reduce unnecessary hashing. |
-| Taxonomy | Optional deterministic extension mapping, such as `.pptx` → `Presentations`, `.png` → `Images`, and `.mp3` → `Audio`. |
+| Large files | Shows files of 100 MB or more in red, with a pie chart of what takes up space, and warns when the drive has less than 10% free space. |
+| Code safety | Code files are never moved or renamed, and project folders are left as they are. |
+| Tidier names | Always proposed: `file_1.txt` becomes `File 1.txt`. |
+| Duplicate Detection | Optional SHA-256 analysis; one copy stays and extra copies move to a `Duplicates` folder. |
+| Taxonomy | Optional deterministic sorting by type and year, such as `Documents/2026`. |
+| Consistent results | An unchanged folder gets the same plan; saved AI replies are reused. |
 | AI planning (OpenAI) | Optional. Proposes a naming convention, folders, and file names through the OpenAI API, using your own key. |
 | Why? | Explains in plain language how duplicates and file types are handled. |
 | Review and apply | Before and after folder trees; users untick files or folders, then confirm. Folders emptied by the moves are removed. |
 | Undo & History | Undoes the last operation or all operations on a folder, restoring the folders they removed. |
 | Persistent settings | Saves analysis options, the AI model, and the theme between sessions. |
 
-Duplicate Detection reports files; it does not delete them. Files with unknown extensions stay where they are. Existing destination conflicts are skipped rather than overwritten or silently renamed.
+Duplicate Detection never deletes files. Unknown file types are not sorted or renamed. Nothing is overwritten; a name clash gets a numbered name that you see in the preview.
 
 ## Screenshots
 
@@ -142,11 +145,12 @@ The tests cover inventory scanning, content-based duplicate detection, determini
 
 - Scanning, duplicate detection, and taxonomy run locally and send nothing.
 - Data goes to OpenAI only when you select **Use AI** or **Send to OpenAI**: the folder's own name, relative file paths, sizes, modified dates, your instructions, and, if you opt in, short text excerpts. You can exclude files first. Do not send confidential data without permission.
+- Saved AI replies (the suggested names and folders) stay in the user's app data folder.
 - The OpenAI API key is stored in Windows Credential Manager, not in project or settings files.
 - AI suggestions are checked for unsafe paths, invalid Windows names, changed extensions, and existing destinations before you review them.
 - The scanner inventories metadata; it does not read document contents for taxonomy or duplicate detection.
 - Duplicate Detection hashes file contents only for same-size candidates.
-- Duplicate files are reported, never automatically deleted.
+- Duplicate files are never deleted automatically.
 - Taxonomy creates suggestions; files are moved only after explicit user approval.
 - File operations validate paths and destination conflicts before applying changes.
 - Applying removes folders that the moves leave empty; undo recreates them.
@@ -164,7 +168,7 @@ For security concerns, see [SECURITY.md](SECURITY.md).
 - Large folders and large files may take time to hash; users can cancel a scan cooperatively during folder traversal and SHA-256 hashing.
 - The Windows installer is not code-signed, so Windows shows a warning the first time it runs.
 - AI planning handles up to 1,000 files, sent in groups of 200.
-- AI planning is tested with simulated responses and has not yet been verified against the live OpenAI API.
+- AI planning has been checked against the live OpenAI API (`gpt-6-luna`) only on a small sample folder.
 - A crash or power loss while files are moving is not recovered automatically; unfinished files remain in a `.foldorg_staging_…` folder.
 
 ## Roadmap

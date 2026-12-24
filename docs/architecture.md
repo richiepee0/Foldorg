@@ -65,25 +65,28 @@ flowchart TB
 | `foldorg/ui/settings_dialog.py` | Collects the API key, model, and analysis options. | Persist settings directly. |
 | `foldorg/ui/ai_dialogs.py` | Asks before sending data and shows exactly what will be sent. | Call the API or move files. |
 | `foldorg/ui/compare_trees.py` | Shows the before and after folder trees and returns the ticked moves. | Move files. |
+| `foldorg/ui/sizes_tab.py` | Pie chart and list of the biggest files, with large files in red. | Delete files. |
+| `foldorg/ui/name_legend.py` | Labels the title, detail, and file type of a proposed name. | Change names. |
 | `foldorg/ui/why_dialog.py` | Explains duplicate detection and grouping, using the taxonomy map itself. | Change the plan. |
 | `foldorg/ui/theme.py` | Applies the light or dark palette to `resources/styles.qss`. | Store preferences. |
 | `foldorg/core/scanner.py` | Builds the baseline inventory from filesystem metadata. | Read document content for semantic interpretation. |
 | `foldorg/core/large_files.py` | Lists files of 100 MB or more from the inventory and checks free drive space. | Delete files or measure system performance. |
 | `foldorg/core/duplicate_detector.py` | Groups exact duplicates using size as a prefilter and SHA-256 as the content comparison. | Delete duplicates. |
-| `foldorg/core/taxonomy.py` | Maps extensions to categories and proposes relative destinations. | Move files or overwrite destinations. |
+| `foldorg/core/taxonomy.py` | Plans local changes: sorting by type, tidier names, and setting duplicates aside. | Move files or overwrite destinations. |
+| `foldorg/core/naming.py` | Cleans file names and checks that they are valid on Windows. | Rename anything. |
 | `foldorg/core/file_operations.py` | Validates and applies approved moves; records created directories; removes emptied ones; performs undo; stores the history. | Decide which files should be organized. |
 | `foldorg/core/settings_store.py` | Loads and saves preferences and locates the undo history file. | Contain user interface logic. |
 
 ## 4. Scan behavior
 
-Every folder selection starts a baseline inventory scan. Optional analyses are then conditionally executed:
+Every folder selection scans the folder and always proposes tidier file names. The two settings add to that:
 
-| Duplicate Detection | Taxonomy | Result |
+| Duplicate Detection | Taxonomy | Proposed changes |
 |---|---|---|
-| Off | Off | Inventory only |
-| On | Off | Inventory plus exact duplicate groups |
-| Off | On | Inventory plus taxonomy categories and proposed moves |
-| On | On | Inventory plus both independent analyses |
+| Off | Off | Tidier names |
+| On | Off | Tidier names; extra copies moved to `Duplicates` |
+| Off | On | Tidier names; files sorted by type and year |
+| On | On | Tidier names; files sorted by type and year; extra copies moved to `Duplicates/<type>` |
 
 Scanning, applying, and undo run on background threads so the window stays responsive; the window cannot be closed while files are moving. A folder with more than 5,000 files is rejected with a friendly message.
 
@@ -108,7 +111,15 @@ Taxonomy uses `EXTENSION_CATEGORIES` in `foldorg/core/taxonomy.py`. Each known e
 - `.xlsx` and `.csv` → `Spreadsheets`
 - `.pdf` → `PDFs`
 
-The planner preserves the existing relative subfolder path under the category. Unknown file types are reported as uncategorized and are not moved automatically.
+With Taxonomy on, a sorted file goes to `Category/Year`, keeping its subfolders. The year comes from a full date in the file name, otherwise from the modified date. A file already in a year folder stays there. Unknown file types are not sorted.
+
+Names and duplicates follow fixed rules (`foldorg/core/naming.py` and `taxonomy.py`):
+
+- Underscores and repeated spaces become single spaces, words are capitalized, and dates such as `2024_01_05` become `2024-01-05`. Extensions never change.
+- One copy of each duplicate group stays, preferring one without "copy" or "(1)" in its name. The others move to `Duplicates`, and files already there are left alone.
+- Code files are never moved, renamed, or set aside. A folder holding `.git` or a project file such as `package.json` or `*.sln` is left entirely as it is, and its files are not sent to AI.
+- Only documents, spreadsheets, presentations, PDFs, images, audio, video, and archives are renamed or set aside. Installers and unknown types keep their names.
+- A name clash gets a visible number, such as `File 1 (2).txt`.
 
 ## 7. File-operation safety boundary
 
@@ -129,7 +140,9 @@ Settings and the undo history are stored in the current user's application data 
 
 ## 9. AI integration boundary
 
-Exact duplicate detection and extension-based taxonomy stay deterministic. The optional AI planner (OpenAI) is used only for naming and grouping, where judgment helps.
+Exact duplicate detection and extension-based taxonomy stay deterministic. The optional AI planner (OpenAI) is used only for naming and grouping, where judgment helps. AI supplies names; the same fixed rules as without AI handle duplicates and, with Taxonomy on, folders. AI-suggested folders apply only when Taxonomy is off.
+
+A model may word things differently each time, so each reply is saved in `ai_cache.json` in the app data folder and reused while the files, instructions, model, and prompt are unchanged.
 
 | Module | Responsibility |
 |---|---|

@@ -8,21 +8,31 @@ def explanation(used_ai: bool, settings: dict) -> str:
     def off(enabled: bool) -> str:
         return "" if enabled else " <i>(turned off in Settings)</i>"
 
-    taxonomy_note = " <i>(not used for this plan; AI suggested it)</i>" if used_ai else (
-        off(settings["taxonomy"])
-    )
+    taxonomy_note = off(settings["taxonomy"])
+    names_note = " <i>(suggested by AI in this plan)</i>" if used_ai else ""
     return (
         f"<h3>Duplicates{off(settings['duplicate_detection'])}</h3>"
-        "<p>Files with exactly the same content, even if their names differ. "
-        "Foldorg lists them for you and never deletes them.</p>"
+        "<p>Files with exactly the same content, even if their names differ. One copy stays "
+        "and the extra copies go to a <b>Duplicates</b> folder. Nothing is deleted.</p>"
         f"<h3>Taxonomy{taxonomy_note}</h3>"
         "<p>Sorting files into groups by what kind of file they are, such as Documents, "
-        "Images, Videos, Audio, Spreadsheets and Presentations. Files Foldorg does not "
-        "recognize, and hidden or system files, stay where they are.</p>"
+        "Images, Videos, Audio, Spreadsheets and Presentations, then by year. The year comes "
+        "from a date in the file name, or else from when the file was last changed. Files "
+        "Foldorg does not recognize, and hidden or system files, stay where they are.</p>"
+        "<h3>Code and projects</h3>"
+        "<p>Code files are never moved or renamed, and a folder holding a project (for "
+        "example one with <i>package.json</i>) is left as it is, so it keeps working.</p>"
+        f"<h3>File names{names_note}</h3>"
+        "<p>Underscores and extra spaces are removed and words are capitalized, so "
+        "<i>file_1.txt</i> becomes <i>File 1.txt</i>. AI names read <i>Title - Detail</i>. "
+        "Unrecognized files keep their names.</p>"
+        "<p>The same folder gives the same suggestions. An AI answer is saved and reused "
+        "until the files or your instructions change.</p>"
         "<h3>Preview</h3>"
         "<p><b>Before</b> is your folder today. <b>After</b> is how it will look. "
-        "Untick anything under Before that should not move.</p>"
-        "<p>Nothing moves until you select <b>Apply Changes</b> and confirm. Folders left "
+        "Untick anything under Before that should stay as it is. Large files "
+        "(100 MB or more) are shown in red.</p>"
+        "<p>Nothing changes until you select <b>Apply Changes</b> and confirm. Folders left "
         "empty are removed. <b>Undo &amp; History</b> puts everything back.</p>"
     )
 

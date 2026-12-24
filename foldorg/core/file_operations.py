@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -15,6 +16,29 @@ def _safe_path(root: Path, relative_path: str) -> Path:
     if root not in resolved.parents:
         raise ValueError(f"Path escapes the selected folder: {relative_path}")
     return resolved
+
+
+def _target_path(root: Path, relative_path: str) -> Path:
+    """Like _safe_path, but keep the requested capitals if the file already exists."""
+    name = relative_path.replace("\\", "/").rsplit("/", 1)[-1]
+    return _safe_path(root, relative_path).parent / name
+
+
+def _restore(stage: Path, staged: list, finished: list, moved_to: str, came_from: str) -> None:
+    """Roll back a failed batch without ever deleting a file."""
+    # Return finished files to staging first, so no original path is still occupied.
+    temporaries = {id(item): temporary for temporary, item in staged}
+    for item in reversed(finished):
+        if item[moved_to].exists():
+            shutil.move(str(item[moved_to]), str(temporaries[id(item)]))
+    for temporary, item in reversed(staged):
+        if temporary.exists():
+            item[came_from].parent.mkdir(parents=True, exist_ok=True)
+            if not item[came_from].exists():
+                shutil.move(str(temporary), str(item[came_from]))
+    # Keep the staging folder if anything could not be put back.
+    with suppress(OSError):
+        stage.rmdir()
 
 
 def _collect_new_destination_directories(root: Path, destinations: list[Path]) -> list[str]:
@@ -68,14 +92,16 @@ def apply_moves(root_folder: str, operations: list[dict]) -> list[dict]:
 
     prepared = []
     seen_destinations = set()
+    moving = {str(_safe_path(root, operation["source"])).casefold() for operation in operations}
     for operation in operations:
         source_rel = operation["source"]
         destination_rel = operation["destination"]
         source = _safe_path(root, source_rel)
-        destination = _safe_path(root, destination_rel)
+        destination = _target_path(root, destination_rel)
         if not source.is_file():
             raise FileNotFoundError(f"Source file is missing: {source_rel}")
-        if destination.exists():
+        # A path held by a file that is itself moving (or only changing capitals) is free.
+        if destination.exists() and str(destination).casefold() not in moving:
             raise FileExistsError(f"Destination already exists: {destination_rel}")
         destination_key = str(destination).casefold()
         if destination_key in seen_destinations:
@@ -128,19 +154,7 @@ def apply_moves(root_folder: str, operations: list[dict]) -> list[dict]:
         return journal
 
     except Exception:
-        for item in reversed(completed):
-            current, original = item["destination"], item["source"]
-            if current.exists():
-                original.parent.mkdir(parents=True, exist_ok=True)
-                if not original.exists():
-                    shutil.move(str(current), str(original))
-        for temporary, item in reversed(staged):
-            if temporary.exists():
-                original = item["source"]
-                original.parent.mkdir(parents=True, exist_ok=True)
-                if not original.exists():
-                    shutil.move(str(temporary), str(original))
-        shutil.rmtree(stage, ignore_errors=True)
+        _restore(stage, staged, completed, moved_to="destination", came_from="source")
         _remove_empty_directories(root, created_directories)
         raise
 
@@ -156,12 +170,13 @@ def undo_moves(root_folder: str, journal: list[dict]) -> list[str]:
         created_directories.extend(item.get("created_directories", []))
 
     prepared = []
+    moving = {str(_safe_path(root, item["destination"])).casefold() for item in journal}
     for item in journal:
         current = _safe_path(root, item["destination"])
-        original = _safe_path(root, item["source"])
+        original = _target_path(root, item["source"])
         if not current.is_file():
             raise FileNotFoundError(f"Cannot undo; moved file is missing: {item['destination']}")
-        if original.exists():
+        if original.exists() and str(original).casefold() not in moving:
             raise FileExistsError(f"Cannot undo because the original location is occupied: {item['source']}")
         prepared.append({
             "current": current,
@@ -187,17 +202,7 @@ def undo_moves(root_folder: str, journal: list[dict]) -> list[str]:
             restored.append(item)
         stage.rmdir()
     except Exception:
-        for item in reversed(restored):
-            if item["original"].exists():
-                item["current"].parent.mkdir(parents=True, exist_ok=True)
-                if not item["current"].exists():
-                    shutil.move(str(item["original"]), str(item["current"]))
-        for temporary, item in reversed(staged):
-            if temporary.exists():
-                item["current"].parent.mkdir(parents=True, exist_ok=True)
-                if not item["current"].exists():
-                    shutil.move(str(temporary), str(item["current"]))
-        shutil.rmtree(stage, ignore_errors=True)
+        _restore(stage, staged, restored, moved_to="original", came_from="current")
         raise
 
     return _remove_empty_directories(root, created_directories)

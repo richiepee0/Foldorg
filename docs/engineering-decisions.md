@@ -4,27 +4,31 @@ This file records important implementation choices and why they were made.
 
 ## Deterministic algorithms before AI
 
-Duplicate detection is based on file-content SHA-256 hashes. Taxonomy is based on a documented extension-to-category mapping. These tasks do not need an LLM, and deterministic implementations are easier to test and explain.
+Duplicate detection, Taxonomy, and name cleanup follow fixed rules. These tasks do not need an LLM, and deterministic implementations are easier to test and explain.
 
-## Baseline inventory always runs
+## Tidier names are always proposed
 
-The scan inventory is the foundation of every scan. Duplicate Detection and Taxonomy are optional analyses, not prerequisites for seeing the contents of a selected folder.
+Every scan offers cleaner file names, even with both settings off, so there is no extra option to manage. Nothing is renamed until the user approves.
 
 ## Independent optional analyses
 
-Duplicate Detection and Taxonomy run independently. Enabling both should produce both sets of findings without one feature suppressing the other.
+Duplicate Detection and Taxonomy can each be turned on or off without affecting the other.
 
 ## Review before mutation
 
-Taxonomy produces a proposed move list. The user reviews and approves selected operations before the file-operation layer is called.
+The planner produces a proposed change list. The user reviews and approves it before the file-operation layer is called.
 
-## Never delete duplicates automatically
+## Set duplicates aside, never delete them
 
-Duplicate detection is informational. Deletion is intentionally excluded from the current behavior because an identical file may still be important in its current context.
+Extra copies are moved to a `Duplicates` folder, and one copy stays. Deletion is excluded because an identical file may still be important.
 
-## Conflict means stop, not overwrite
+## Leave code alone
 
-Existing destination files and ambiguous destination collisions are surfaced as conflicts. The application does not silently overwrite or invent a new filename.
+Moving or renaming source files breaks imports and builds. Code files stay where they are, and folders holding a project are left untouched.
+
+## Never overwrite
+
+A name clash is resolved with a numbered name that is visible in the preview before anything changes.
 
 ## Keep user state out of the repository
 

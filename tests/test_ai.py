@@ -6,7 +6,9 @@ import urllib.error
 import zipfile
 from pathlib import Path
 
-from foldorg.core.ai_client import AIError, request_plan, request_plan_in_batches
+from foldorg.core.ai_client import (
+    AIError, request_key, request_plan, request_plan_in_batches, reuse_or_request,
+)
 from foldorg.core.ai_payload import AI_BATCH_SIZE, build_payload
 from foldorg.core.ai_plan import build_ai_plan
 from foldorg.core.file_operations import apply_moves, undo_moves
@@ -100,6 +102,21 @@ class AIOrganizerTests(unittest.TestCase):
         self.assertEqual([size for size, _ in calls], [AI_BATCH_SIZE, 1])
         self.assertIn("A_B", calls[1][1])
         self.assertEqual([item["id"] for item in result["files"]], [0, AI_BATCH_SIZE])
+
+    def test_an_unchanged_request_reuses_the_saved_answer(self):
+        cache, calls = self.root / "cache.json", []
+
+        def fetch():
+            calls.append(1)
+            return {"files": [len(calls)]}
+
+        key = request_key("model", {"files": []})
+        first = reuse_or_request(cache, key, fetch)
+        second = reuse_or_request(cache, key, fetch)
+
+        self.assertEqual(first, ({"files": [1]}, False))
+        self.assertEqual(second, ({"files": [1]}, True))
+        self.assertNotEqual(request_key("model", {"files": []}, "by year"), key)
 
     def test_client_explains_a_rejected_key(self):
         def opener(request, timeout):
