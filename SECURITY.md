@@ -14,10 +14,11 @@ Please do not publish sensitive exploit details in a public issue. Use GitHub's 
 - AI replies are treated as untrusted and validated before the user sees them.
 - Applying removes folders left empty by the moves; undo recreates them.
 - The API key is kept in Windows Credential Manager. Never commit a key.
+- Saved AI replies, which contain suggested file and folder names, are stored in the user's app data folder.
 - The scanner collects file metadata; duplicate detection reads bytes only to calculate hashes for candidate files.
 - Duplicate Detection never deletes files.
 - Taxonomy changes require explicit user review and approval.
-- Existing destination conflicts are rejected rather than overwritten.
+- Existing files are never overwritten; clashes get a numbered name or are skipped.
 - Undo only removes directories recorded as created by Foldorg and only when they are empty.
 
 Foldorg is an early prototype. Do not use it as the only protection for important files; keep backups and test with disposable folders.

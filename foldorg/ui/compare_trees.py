@@ -4,7 +4,10 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
+
+from foldorg.ui.theme import LARGE_FILE_COLOR
 
 
 def _order(path: str) -> list:
@@ -23,6 +26,10 @@ def _bold(item: QTreeWidgetItem) -> None:
     font = item.font(0)
     font.setBold(True)
     item.setFont(0, font)
+
+
+def _mark_large(item: QTreeWidgetItem) -> None:
+    item.setForeground(0, QColor(LARGE_FILE_COLOR))
 
 
 class FolderTree(QTreeWidget):
@@ -55,8 +62,11 @@ class AfterTree(FolderTree):
     def __init__(self):
         super().__init__("After (proposed)")
 
-    def load(self, root: str, paths: list[str], moves: list[dict]) -> None:
+    def load(self, root: str, paths: list[str], moves: list[dict], large=frozenset()) -> None:
         files, folders = self.fill(root, after_structure(paths, moves))
+        moved = {move["source"]: move["destination"] for move in moves}
+        for path in large:
+            _mark_large(files[moved.get(path, path)])
         for move in moves:
             item = files[move["destination"]]
             item.setToolTip(0, f'Was: {move["source"]}')
@@ -80,10 +90,12 @@ class BeforeTree(FolderTree):
         self._refresh_timer.timeout.connect(self._refresh)
         self.itemChanged.connect(self._on_item_changed)
 
-    def load(self, root: str, paths: list[str], moves: list[dict]) -> None:
+    def load(self, root: str, paths: list[str], moves: list[dict], large=frozenset()) -> None:
         self.blockSignals(True)
         self._leaves, self._folders = [], {}
         files, folders = self.fill(root, sorted(paths, key=_order))
+        for path in large:
+            _mark_large(files[path])
         for move in moves:
             item = files[move["source"]]
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)

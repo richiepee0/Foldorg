@@ -2,7 +2,7 @@
 [Setup]
 AppId={{7E0C2B5A-9D1F-4C3E-A6B8-2F4D9E1C7A53}
 AppName=Foldorg
-AppVersion=0.1.0
+AppVersion=0.2.0
 ; Installs for the current user only, so no administrator password is needed.
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Foldorg

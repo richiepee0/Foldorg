@@ -55,7 +55,7 @@ class ConfirmSendDialog(QDialog):
 
         buttons = QHBoxLayout()
         review = QPushButton("Review data")
-        skip = QPushButton("Sort by type only")
+        skip = QPushButton("Continue without AI")
         for button in (review, skip):
             button.setObjectName("secondary")
             button.setAutoDefault(False)

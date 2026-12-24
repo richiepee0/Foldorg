@@ -12,6 +12,10 @@ QLabel#title { font-size: 28pt; font-weight: 700; }
 QLabel#heading { font-size: 18pt; font-weight: 600; }
 QLabel#muted { color: @muted; }
 QLabel#warning { color: @warning; }
+QLabel#chip {
+    background: @surface; border: 1px solid @border; border-radius: 6px; padding: 2px 8px;
+    font-weight: 600;
+}
 
 QPushButton {
     background: @accent; color: @accentText; border: 1px solid @accent;

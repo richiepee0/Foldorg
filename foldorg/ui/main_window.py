@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QVBoxLayout, QWidget,
 )
 
-from foldorg.core.ai_client import request_plan_in_batches
+from foldorg.core.ai_client import request_key, request_plan_in_batches, reuse_or_request
 from foldorg.core.ai_payload import AI_MAX_FILES, MAX_FOLDER_FILES, build_payload, eligible_files
 from foldorg.core.ai_plan import build_ai_plan
 from foldorg.core.api_key import delete_api_key, load_api_key, save_api_key
@@ -27,21 +27,17 @@ from foldorg.core.large_files import find_large_files
 from foldorg.core.scan_cancellation import raise_if_cancelled
 from foldorg.core.scanner import scan_folder
 from foldorg.core.settings_store import SettingsStore
-from foldorg.core.taxonomy import build_taxonomy_plan
+from foldorg.core.taxonomy import (
+    CODE_CATEGORY, DUPLICATES_FOLDER, build_taxonomy_plan, category_for_extension,
+    in_duplicates_folder, project_files,
+)
 from foldorg.ui.ai_dialogs import ConfirmSendDialog, make_table
-from foldorg.ui.settings_dialog import SettingsDialog
 from foldorg.ui.compare_trees import AfterTree, BeforeTree
+from foldorg.ui.name_legend import NameLegend
+from foldorg.ui.settings_dialog import SettingsDialog
+from foldorg.ui.sizes_tab import SizesPage
 from foldorg.ui.theme import RESOURCES, apply_theme
 from foldorg.ui.why_dialog import WhyDialog
-
-
-def format_size(byte_count: int) -> str:
-    value = float(byte_count)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{int(value):,} B" if unit == "B" else f"{value:,.1f} {unit}"
-        value /= 1024
-    return f"{byte_count:,} B"
 
 
 def plural(count: int, word: str) -> str:
@@ -57,14 +53,21 @@ def analyze_folder(folder: str, settings: dict, report, cancel_event: Event) -> 
         duplicates = detect_duplicates(folder, inventory["files"], cancel_event=cancel_event)
     report(75, "Checking file sizes…")
     large_files = find_large_files(folder, inventory["files"])
-    taxonomy = {"moves": [], "conflicts": []}
-    if settings["taxonomy"]:
-        taxonomy = build_taxonomy_plan(
-            folder, eligible_files(inventory["files"]), cancel_event=cancel_event
-        )
+    # Project detection needs hidden entries such as .git, so it uses the full inventory.
+    projects = project_files([record["relative_path"] for record in inventory["files"]])
+    code_safe = {
+        record["relative_path"] for record in eligible_files(inventory["files"])
+        if record["relative_path"] in projects
+        or category_for_extension(record["extension"]) == CODE_CATEGORY
+    }
+    local_plan = build_taxonomy_plan(
+        folder, eligible_files(inventory["files"]), cancel_event=cancel_event,
+        sort_by_type=settings["taxonomy"],
+        duplicate_groups=duplicates["groups"] if duplicates else (), protected=code_safe,
+    )
     report(100, "Scan complete")
-    return {"inventory": inventory, "duplicates": duplicates,
-            "large_files": large_files, "taxonomy": taxonomy}
+    return {"inventory": inventory, "duplicates": duplicates, "code_safe": code_safe,
+            "large_files": large_files, "local_plan": local_plan}
 
 
 class BackgroundTask(QObject):
@@ -245,10 +248,12 @@ class MainWindow(QMainWindow):
         self.before_tree.selection_changed.connect(self._on_selection_changed)
         compare.addWidget(self.before_tree)
         compare.addWidget(self.after_tree)
-        self.duplicates_table = make_table(["Identical files", "Group"], (0,))
-        self.large_table = make_table(["Large file", "Size"], (0,))
+        self.duplicates_table = make_table(["Identical files", "Group", "Suggestion"], (0,))
+        self.sizes_page = SizesPage()
+        self.name_legend = NameLegend()
+        layout.addWidget(self.name_legend)
         layout.addWidget(self.tabs, 1)
-        hint = QLabel("Untick anything under Before that should not move.")
+        hint = QLabel("Untick anything under Before that should stay as it is.")
         hint.setObjectName("muted")
         layout.addWidget(hint)
 
@@ -375,21 +380,30 @@ class MainWindow(QMainWindow):
     def _on_scanned(self, results: dict):
         self.results = results
         files = results["inventory"]["files"]
+        local_plan = results["local_plan"]
+        # Extra copies are handled locally, and code is never changed, so neither is sent.
+        set_aside = {move["source"] for move in local_plan["duplicate_moves"]}
+        code_safe = results["code_safe"]
+        ai_files = eligible_files([
+            record for record in files
+            if record["relative_path"] not in set_aside | code_safe
+            and not in_duplicates_folder(record["relative_path"])
+        ])
         try:
             api_key = load_api_key()
         except Exception:
             api_key = None
-        if not api_key or not eligible_files(files):
-            self.show_plan(results["taxonomy"])
+        if not api_key or not ai_files:
+            self.show_plan(local_plan)
             return
-        if len(eligible_files(files)) > AI_MAX_FILES:
-            self.show_plan(results["taxonomy"], f"AI naming handles up to {AI_MAX_FILES:,} files.")
+        if len(ai_files) > AI_MAX_FILES:
+            self.show_plan(local_plan, f"AI naming handles up to {AI_MAX_FILES:,} files.")
             return
 
         folder, model = self.folder, self.settings["ai_model"]
         dialog = ConfirmSendDialog(
-            len(eligible_files(files)),
-            lambda excerpts: build_payload(folder, files, excerpts),
+            len(ai_files),
+            lambda excerpts: build_payload(folder, ai_files, excerpts),
             model,
             self,
         )
@@ -397,7 +411,7 @@ class MainWindow(QMainWindow):
             self.show_home()
             return
         if not dialog.use_ai:
-            self.show_plan(results["taxonomy"])
+            self.show_plan(local_plan)
             return
 
         reviewed = dialog.payload
@@ -405,17 +419,32 @@ class MainWindow(QMainWindow):
         instructions = dialog.instructions.text().strip()
 
         def ask_ai(report):
-            payload = reviewed or build_payload(folder, files, excerpts)
+            payload = reviewed or build_payload(folder, ai_files, excerpts)
 
             def before_batch(number, total):
                 # Stops further (billed) requests once the user cancels.
                 raise_if_cancelled(cancel_event)
                 report((number - 1) * 100 // total, f"Part {number} of {total}. This can take a while.")
 
-            response = request_plan_in_batches(api_key, model, payload, instructions, before_batch)
-            return build_ai_plan(folder, payload, response)
+            def fetch():
+                return request_plan_in_batches(api_key, model, payload, instructions, before_batch)
+
+            key = request_key(model, payload, instructions)
+            response, reused = reuse_or_request(cache_path, key, fetch)
+            ai_plan = build_ai_plan(folder, payload, response)
+            # The same rules as without AI place the files; AI supplies the names.
+            plan = build_taxonomy_plan(
+                folder, eligible_files(files), cancel_event=cancel_event,
+                sort_by_type=sort_by_type, duplicate_groups=duplicate_groups,
+                suggestions={move["source"]: move["destination"] for move in ai_plan["moves"]},
+                protected=code_safe,
+            )
+            return {**plan, "conflicts": ai_plan["conflicts"] + plan["conflicts"], "reused": reused}
 
         cancel_event = self.cancel_event
+        cache_path = self.store.directory / "ai_cache.json"
+        sort_by_type = self.settings["taxonomy"]
+        duplicate_groups = results["duplicates"]["groups"] if results["duplicates"] else ()
         self._show_loading("Getting AI suggestions", "This can take a minute.", busy=True)
         self.task = BackgroundTask(
             self, ask_ai, self.show_plan, self._on_ai_failed,
@@ -424,7 +453,7 @@ class MainWindow(QMainWindow):
 
     def _on_ai_failed(self, error: Exception):
         QMessageBox.warning(self, "AI was not available", str(error))
-        self.show_plan(self.results["taxonomy"], "Showing suggestions by file type instead of AI.")
+        self.show_plan(self.results["local_plan"], "Showing suggestions made without AI.")
 
     # Plan preview
 
@@ -432,16 +461,27 @@ class MainWindow(QMainWindow):
         self.plan = plan
         self.moves = plan["moves"]
         conflicts = plan["conflicts"]
+        code_safe = len(self.results["code_safe"])
         if self.moves:
             summary = plural(len(self.moves), "suggested change")
         elif not eligible_files(self.results["inventory"]["files"]):
             summary = "No files to organize in this folder"
-        elif plan is self.results["taxonomy"] and not self.settings["taxonomy"]:
-            summary = "Nothing to apply yet because Taxonomy is turned off"
+        elif code_safe == len(self._movable_paths()):
+            summary = "Nothing to change. Code and projects are left as they are so they keep working."
+        elif plan is self.results["local_plan"] and not self.settings["taxonomy"]:
+            summary = "Nothing to rename or move. Turn on Taxonomy to sort by type."
         else:
-            summary = "Nothing to change. Files are already organized or of an unknown type."
-        if plan.get("naming_convention"):
-            summary += f' · Naming: {plan["naming_convention"]}'
+            summary = "Nothing to change. This folder is already organized."
+        if code_safe and code_safe < len(self._movable_paths()):
+            summary += f" · {plural(code_safe, 'code or project file')} left in place"
+        duplicate_count = sum(
+            move["destination"].startswith(f"{DUPLICATES_FOLDER}/") for move in self.moves
+        )
+        if duplicate_count:
+            copies = "copy" if duplicate_count == 1 else "copies"
+            summary += f" · {duplicate_count} extra {copies} to Duplicates"
+        if plan.get("reused"):
+            summary += " · Same AI answer as last time; nothing was sent"
         if conflicts:
             summary += f" · {len(conflicts)} skipped for safety"
         self.plan_summary.setText(summary)
@@ -454,12 +494,13 @@ class MainWindow(QMainWindow):
         self.tabs.clear()
         self.tabs.addTab(self.compare_page, "Before / After")
         self._add_duplicates_tab()
-        self._add_large_files_tab()
+        self._add_sizes_tab()
         self.tabs.tabBar().setVisible(self.tabs.count() > 1)
-        self.before_tree.load(self.folder, self._paths(), self.moves)
+        self.name_legend.show_example(self.moves)
+        self.before_tree.load(self.folder, self._paths(), self.moves, self._large_paths())
         self.taxonomy_button.setVisible(
-            plan is self.results["taxonomy"] and not self.settings["taxonomy"]
-            and bool(eligible_files(self.results["inventory"]["files"]))
+            plan is self.results["local_plan"] and not self.settings["taxonomy"] and not self.moves
+            and any(path not in self.results["code_safe"] for path in self._movable_paths())
         )
         # Undo is available only once changes have been applied to this folder.
         self.history_button.setEnabled(bool(self._folder_history()))
@@ -468,6 +509,12 @@ class MainWindow(QMainWindow):
     def _paths(self) -> list[str]:
         return [record["relative_path"] for record in self.results["inventory"]["files"]]
 
+    def _movable_paths(self) -> list[str]:
+        return [record["relative_path"] for record in eligible_files(self.results["inventory"]["files"])]
+
+    def _large_paths(self) -> set[str]:
+        return {record["relative_path"] for record in self.results["large_files"]["files"]}
+
     def turn_on_taxonomy(self):
         self.settings["taxonomy"] = True
         self.store.save(self.settings)
@@ -475,11 +522,11 @@ class MainWindow(QMainWindow):
 
     def _on_selection_changed(self):
         selected = self.before_tree.selected_moves()
-        self.after_tree.load(self.folder, self._paths(), selected)
+        self.after_tree.load(self.folder, self._paths(), selected, self._large_paths())
         self.apply_button.setEnabled(bool(selected))
 
     def show_why(self):
-        used_ai = self.plan is not self.results["taxonomy"]
+        used_ai = self.plan is not self.results["local_plan"]
         WhyDialog(used_ai, self.settings, self).exec()
 
     def _fill(self, table, rows: list[tuple[str, str]]):
@@ -492,24 +539,31 @@ class MainWindow(QMainWindow):
         duplicates = self.results["duplicates"]
         if not duplicates or not duplicates["groups"]:
             return
+        extras = {move["source"] for move in self.results["local_plan"]["duplicate_moves"]}
         self._fill(self.duplicates_table, [
-            (path, str(number))
+            (path, str(number), self._duplicate_role(path, extras))
             for number, group in enumerate(duplicates["groups"], start=1)
             for path in group["files"]
         ])
         self.tabs.addTab(self.duplicates_table, f'Duplicates ({duplicates["duplicate_file_count"]})')
 
-    def _add_large_files_tab(self):
-        large = self.results["large_files"]
-        if not large["files"] and not large["low_disk_space"]:
+    @staticmethod
+    def _duplicate_role(path: str, extras: set[str]) -> str:
+        if path in extras:
+            return "Move to Duplicates"
+        return "Already set aside" if in_duplicates_folder(path) else "Keep"
+
+    def _add_sizes_tab(self):
+        files = self.results["inventory"]["files"]
+        if not files:
             return
-        self._fill(self.large_table, [
-            (record["relative_path"], format_size(record["size_bytes"])) for record in large["files"]
-        ])
-        title = f'Large files ({large["large_file_count"]})'
+        large = self.results["large_files"]
+        self.sizes_page.load(files, large)
+        count = large["large_file_count"]
+        title = f"Large files ({count})" if count else "File sizes"
         if large["low_disk_space"]:
             title += " · Low disk space"
-        self.tabs.addTab(self.large_table, title)
+        self.tabs.addTab(self.sizes_page, title)
 
     def _move_files(self, title: str, work, on_success, on_failure_page: QWidget):
         """Move files off the UI thread; the window cannot be closed until it finishes."""
@@ -540,7 +594,7 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Question)
         box.setWindowTitle("Apply Changes")
-        box.setText(f"Are you sure you want to move {plural(count, 'file')}?")
+        box.setText(f"Are you sure you want to move or rename {plural(count, 'file')}?")
         box.setInformativeText("You can undo this afterwards.")
         apply = box.addButton("Apply Changes", QMessageBox.AcceptRole)
         # Named before it is added so the secondary style applies.
@@ -588,7 +642,7 @@ class MainWindow(QMainWindow):
         for number, entry in reversed(list(enumerate(entries, 1))):
             when = entry.get("applied_at", "").replace("T", " ")[:16]
             self.history_list.addItem(
-                f"{number}.  {plural(len(entry['journal']), 'file')} moved   {when}"
+                f"{number}.  {plural(len(entry['journal']), 'file')} changed   {when}"
             )
         self.history_list.setVisible(bool(entries))
         self.undo_last_button.setEnabled(bool(entries))
